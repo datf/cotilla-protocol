@@ -39,6 +39,7 @@ endif
 
 .PHONY: all init submodules wasm web clib server seeder node bins \
 	bootstrap bootstrap-singlefile bootstrap-svelte svelte-bundle svelte-build \
+	fyne fyne-test \
 	release-bin release-wasm release-clib \
 	fmt-check vet test tests perf vendor vuln run tidy clean \
 	testbench testbench-up testbench-down testbench-test
@@ -136,6 +137,17 @@ bootstrap-svelte: svelte-bundle cotilla-bootstrap/node_modules/.package-lock.jso
 ## svelte-build: build standard Svelte SPA using local dist/wasm/
 svelte-build: wasm svelte/node_modules/.modules.yaml
 	COTILLA_WASM_DIR="$(CURDIR)/$(WASM_DIST)" pnpm --prefix svelte run build
+
+FYNE_GOWORK := $(CURDIR)/tools/fyne.work
+
+## fyne: build the native Fyne desktop chat client into dist/bin/cotilla-fyne (against local protocol tree)
+fyne:
+	@mkdir -p $(BIN_DIST)
+	GOWORK=$(FYNE_GOWORK) CGO_ENABLED=1 $(GO) -C fyne build -trimpath -ldflags="$(LDFLAGS)" -o ../$(BIN_DIST)/cotilla-fyne .
+
+## fyne-test: run short unit and headless UI tests for the native Fyne client (against local protocol tree)
+fyne-test:
+	GOWORK=$(FYNE_GOWORK) $(GO) -C fyne test -short -count=1 ./...
 
 ## release-bin: cross-compile server, seeder, and node for TARGET_GOOS/TARGET_GOARCH into dist/release/
 release-bin:
@@ -235,8 +247,8 @@ run: server web
 
 ## vendor: refresh the vendored dependency tree after a dependency change (ADR-0009)
 vendor:
-	$(GO) mod tidy
-	$(GO) mod vendor
+	GOWORK=off $(GO) mod tidy
+	GOWORK=off $(GO) mod vendor
 
 ## vuln: reachability-based vulnerability scan (needs golang.org/x/vuln/cmd/govulncheck)
 vuln:

@@ -4,3 +4,6 @@
 [submodule "cotilla-bootstrap"]
 	path = cotilla-bootstrap
 	url = https://github.com/datf/cotilla-bootstrap.git
+[submodule "fyne"]
+	path = fyne
+	url = https://github.com/datf/p2p-chat-native-client.git
