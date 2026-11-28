@@ -50,16 +50,16 @@ func main() {
 		keygenMode   = flag.Bool("keygen", false, "Generate an Ed25519 publisher keypair and exit")
 		keyOut       = flag.String("key-out", "publisher.json", "Output file for -keygen")
 
-		signMode   = flag.Bool("sign", false, "Sign an application bundle and generate AppManifest JSON")
-		bundleFlag = flag.String("bundle", "", "Path to the application bundle (e.g. dist/cotilla-chat.html)")
-		keyFile    = flag.String("key-file", "publisher.json", "Path to publisher keypair JSON file")
-		privHex    = flag.String("priv", "", "Raw hex private key for signing")
+		signMode    = flag.Bool("sign", false, "Sign an application bundle and generate AppManifest JSON")
+		bundleFlag  = flag.String("bundle", "", "Path to the application bundle (e.g. dist/cotilla-chat.html)")
+		keyFile     = flag.String("key-file", "publisher.json", "Path to publisher keypair JSON file")
+		privHex     = flag.String("priv", "", "Raw hex private key for signing")
 		manifestOut = flag.String("out", "", "Output path for signed manifest JSON (default: stdout)")
-		appIDFlag  = flag.String("app-id", cotilla.DefaultAppID, "Application ID")
+		appIDFlag   = flag.String("app-id", cotilla.DefaultAppID, "Application ID")
 		channelFlag = flag.String("channel", cotilla.DefaultAppChannel, "Distribution channel (e.g. stable)")
 		versionFlag = flag.String("version", "1.0.0", "Application version")
-		seqFlag    = flag.Uint64("seq", 1, "Monotonic sequence number for rolling updates")
-		ttlFlag    = flag.Duration("ttl", 24*time.Hour, "Manifest validity duration")
+		seqFlag     = flag.Uint64("seq", 1, "Monotonic sequence number for rolling updates")
+		ttlFlag     = flag.Duration("ttl", 24*time.Hour, "Manifest validity duration")
 
 		// Daemon flags
 		signalingFlag = flag.String("url", "ws://127.0.0.1:8080/ws", "WebSocket signaling server URL")

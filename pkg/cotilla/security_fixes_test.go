@@ -439,9 +439,9 @@ func TestSecurity_H2_NoFakeUnsignedKeyPackage(t *testing.T) {
 }
 
 // TestSecurity_H3_ReconnectF5ReAdmittedAndOutOfOrderWelcome verifies:
-// 1. After Bob restarts (F5 refresh: same Identity seed, fresh ephemeral KeyPackage), Alice re-admits Bob
-//    with a fresh commit/welcome so Bob can decrypt Epoch N+1.
-// 2. If Bob receives Epoch N+1 commit BEFORE Epoch N Welcome arrives, Bob buffers and applies both!
+//  1. After Bob restarts (F5 refresh: same Identity seed, fresh ephemeral KeyPackage), Alice re-admits Bob
+//     with a fresh commit/welcome so Bob can decrypt Epoch N+1.
+//  2. If Bob receives Epoch N+1 commit BEFORE Epoch N Welcome arrives, Bob buffers and applies both!
 func TestSecurity_H3_ReconnectF5ReAdmittedAndOutOfOrderWelcome(t *testing.T) {
 	roomID := "h3-room"
 	roomKey, _ := GenerateRoomKey()

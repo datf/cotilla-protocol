@@ -415,8 +415,8 @@ func TestPeerAssistedNATRelay(t *testing.T) {
 }
 
 // 5. Scoped Secondary Call Presence & Encrypted Signaling over Relay:
-// - Verify encrypted CallPresence + Noise_IK CallSignal route cleanly across 3 peers without
-//   exposing call payloads or activating calls on unjoined peers.
+//   - Verify encrypted CallPresence + Noise_IK CallSignal route cleanly across 3 peers without
+//     exposing call payloads or activating calls on unjoined peers.
 func TestCallPresenceAndSignalScopedIsolation(t *testing.T) {
 	roomKey, _ := GenerateRoomKey()
 	roomID := "scoped-call-room"

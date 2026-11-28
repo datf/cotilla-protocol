@@ -40,7 +40,7 @@ endif
 .PHONY: all init submodules wasm web clib server seeder node bins \
 	bootstrap bootstrap-singlefile bootstrap-svelte svelte-bundle svelte-build \
 	release-bin release-wasm release-clib \
-	test tests perf vendor vuln run tidy clean \
+	fmt-check vet test tests perf vendor vuln run tidy clean \
 	testbench testbench-up testbench-down testbench-test
 
 all: vendor wasm web clib bins bootstrap svelte-bundle
@@ -204,6 +204,20 @@ release-clib: clib
 		tar -C "$(RELEASE_DIST)/stage-clib" -czf "$(RELEASE_DIST)/$$base.tar.gz" "$$base"; \
 	fi; \
 	rm -rf "$(RELEASE_DIST)/stage-clib"
+
+## fmt-check: verify all Go files are formatted with gofmt
+fmt-check:
+	@unformatted="$$(gofmt -l ./cmd ./pkg ./internal ./wasm ./clib ./testbench)"; \
+	if [ -n "$$unformatted" ]; then \
+		echo "ERROR: unformatted Go files (run gofmt -w):"; \
+		echo "$$unformatted"; \
+		exit 1; \
+	fi
+
+## vet: run go vet across native packages and js/wasm
+vet:
+	$(GO) vet ./...
+	GOOS=js GOARCH=wasm $(GO) vet ./wasm
 
 ## test: run all Go tests (library + pion transport). Use `-short` to skip heavy perf/scaling tests.
 test: bootstrap

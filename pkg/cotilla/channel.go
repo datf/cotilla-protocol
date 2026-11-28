@@ -100,10 +100,10 @@ func (e *Envelope) Decrypt(roomKey RoomKey) ([]byte, error) {
 
 // ChannelState holds isolated cryptographic, MLS, attachment, and sync state for one channel.
 type ChannelState struct {
-	RoomID      string
-	ChannelHash uint32
-	Kind        ChannelKind
-	RoomKey     RoomKey
+	RoomID       string
+	ChannelHash  uint32
+	Kind         ChannelKind
+	RoomKey      RoomKey
 	BootstrapKey RoomKey // Initial PSK / K0 bootstrap key
 
 	RingBuffer *RingBuffer

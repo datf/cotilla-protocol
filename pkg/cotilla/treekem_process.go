@@ -595,4 +595,3 @@ func hmacSHA256(key, data []byte) [32]byte {
 	copy(out[:], m.Sum(nil))
 	return out
 }
-

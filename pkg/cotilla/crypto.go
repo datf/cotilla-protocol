@@ -615,6 +615,3 @@ func OpenGroupPayload(key RoomKey, sealed, aad []byte) ([]byte, error) {
 	}
 	return DecryptRoomPayload(key, sealed[:ns], sealed[ns:], aad)
 }
-
-
-

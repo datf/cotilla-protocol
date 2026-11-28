@@ -107,16 +107,16 @@ func TakeHeapSnapshot() HeapSnapshot {
 
 // GraphMetrics summarizes connected components and shortest-path hop distances.
 type GraphMetrics struct {
-	Nodes          int
-	Edges          int
-	Components     int
-	GiantSize      int
-	Diameter       int
-	AvgPathLen     float64
-	MinDegree      int
-	MaxDegree      int
-	AvgDegree      float64
-	IsolatedNodes  int
+	Nodes         int
+	Edges         int
+	Components    int
+	GiantSize     int
+	Diameter      int
+	AvgPathLen    float64
+	MinDegree     int
+	MaxDegree     int
+	AvgDegree     float64
+	IsolatedNodes int
 }
 
 // AnalyzeGraph computes connected components, giant component, exact diameter, and degree stats

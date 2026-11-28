@@ -862,17 +862,17 @@ func TestEvictionLineage_RogueGroupPartition_NoReAdmittance(t *testing.T) {
 	trX := newMemoryTransport(idX.Address())
 
 	var (
-		muA sync.Mutex
+		muA       sync.Mutex
 		receivedA []string
-		muB sync.Mutex
+		muB       sync.Mutex
 		receivedB []string
-		muC sync.Mutex
+		muC       sync.Mutex
 		receivedC []string
-		muD sync.Mutex
+		muD       sync.Mutex
 		receivedD []string
-		muE sync.Mutex
+		muE       sync.Mutex
 		receivedE []string
-		muX sync.Mutex
+		muX       sync.Mutex
 		receivedX []string
 	)
 
@@ -2131,10 +2131,10 @@ func (s *syncCountingTransport) Send(addr string, data []byte) error {
 }
 
 // TestSyncCatchUp_CoalescesFutureEpochBurst verifies two amplification-storm invariants:
-// 1. Receiving a burst of 50 undecryptable future-epoch packets coalesces into <= 2 PortSyncReq
-//    packets instead of spawning 50 parallel catch-up storms.
-// 2. Receiving duplicate PortSyncRes packets carrying already-applied MLS commits and already-seen
-//    envelopes emits 0 additional PortSyncReq packets and 0 duplicate OnMessage deliveries.
+//  1. Receiving a burst of 50 undecryptable future-epoch packets coalesces into <= 2 PortSyncReq
+//     packets instead of spawning 50 parallel catch-up storms.
+//  2. Receiving duplicate PortSyncRes packets carrying already-applied MLS commits and already-seen
+//     envelopes emits 0 additional PortSyncReq packets and 0 duplicate OnMessage deliveries.
 func TestSyncCatchUp_CoalescesFutureEpochBurst(t *testing.T) {
 	roomID := "room-sync-coalesce-burst"
 	roomKey, _ := GenerateRoomKey()

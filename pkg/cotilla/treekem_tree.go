@@ -62,7 +62,7 @@ type ExportedNode struct {
 // KeyPackage represents a client's pre-published public credentials (RFC 9420 Section 10).
 type KeyPackage struct {
 	Identity  *Identity `json:"-"`
-	InitPriv  *[32]byte `json:"-"` // Ephemeral private key kept locally for Welcome decryption
+	InitPriv  *[32]byte `json:"-"`        // Ephemeral private key kept locally for Welcome decryption
 	SignPub   string    `json:"sign_pub"` // hex Ed25519 identity
 	InitKey   [32]byte  `json:"init_key"` // X25519 HPKE public key
 	Timestamp int64     `json:"timestamp"`
@@ -114,8 +114,8 @@ func canonicalKeyPackageBytes(signPub string, initKey [32]byte, ts int64) []byte
 
 // DirectPathNode contains the public key and encrypted path secret for an ancestor node.
 type DirectPathNode struct {
-	NodeIndex     int              `json:"node_index"`
-	PublicKey     [32]byte         `json:"public_key"`
+	NodeIndex     int                `json:"node_index"`
+	PublicKey     [32]byte           `json:"public_key"`
 	EncryptedKeys map[int]HPKECipher `json:"encrypted_keys"` // copath node index -> ciphertext
 }
 

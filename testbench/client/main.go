@@ -193,10 +193,10 @@ type ClientApp struct {
 	supervisorCancel context.CancelFunc
 	disconnected     bool
 	lastSolicit      time.Time
-	messages     []ReceivedMessage
-	offers       []cot.AttachmentMeta
-	attachments  []ReceivedAttachment
-	autoDownload bool
+	messages         []ReceivedMessage
+	offers           []cot.AttachmentMeta
+	attachments      []ReceivedAttachment
+	autoDownload     bool
 
 	// Secondary WebRTC A/V call media transport & direct invites
 	media             *rtc.CallMediaTransport

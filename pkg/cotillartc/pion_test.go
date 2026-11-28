@@ -100,10 +100,10 @@ func TestPionDataChannelCarriesEphemeralEnvelope(t *testing.T) {
 }
 
 // TestPionSecondaryCallMedia3PeersSFrameAndEviction verifies that:
-// 1. Secondary CallMediaTransport connections negotiate Opus + VP8 tracks in parallel across 3+ peers.
-// 2. Opus audio and multi-packet VP8 video frames are encrypted end-to-end with MLS SFrame keys.
-// 3. A 4th peer outside the MLS group (or an evicted peer whose keys are purged) cannot decrypt
-//    post-eviction media and is disconnected cleanly from secondary connections.
+//  1. Secondary CallMediaTransport connections negotiate Opus + VP8 tracks in parallel across 3+ peers.
+//  2. Opus audio and multi-packet VP8 video frames are encrypted end-to-end with MLS SFrame keys.
+//  3. A 4th peer outside the MLS group (or an evicted peer whose keys are purged) cannot decrypt
+//     post-eviction media and is disconnected cleanly from secondary connections.
 func TestPionSecondaryCallMedia3PeersSFrameAndEviction(t *testing.T) {
 	idA, _ := cot.NewIdentityFromSeed([]byte("pion-call-alice-0000000000000001"))
 	idB, _ := cot.NewIdentityFromSeed([]byte("pion-call-bob-000000000000000002"))
