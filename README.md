@@ -9,7 +9,7 @@ It is designed for **ephemeral burner rooms** and **P2P-seeded web apps**: tempo
 ## 1. Quick Start: Launching Server, Bootstrap, Seeder & Svelte App
 
 ### Prerequisites
-- **Go 1.27+** (module pinned to `go 1.27.0` for GA `goroutineleak` runtime profiles)
+- **Go 1.27+** (module pinned to `go 1.27.4` for GA `goroutineleak` runtime profiles)
 - **Node.js & pnpm** (for `svelte/` and `cotilla-bootstrap/` git submodules)
 - **Podman & podman-compose** (optional, for `make testbench`)
 
