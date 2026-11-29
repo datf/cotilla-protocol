@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -290,5 +291,68 @@ func TestSignaling_ServerQueriesPeersWhenLowAndReplenishes(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatalf("expected to receive FrameAnchorSolicit over DataChannel when anchor pool dropped below target")
+	}
+}
+
+// TestSignaling_HubCloseQuiescesAsyncSolicitAndCallbacks verifies that hub.closeAll()
+// deterministically stops background anchor solicitation goroutines and prevents
+// post-close solicitations from bleeding into subsequent tests.
+func TestSignaling_HubCloseQuiescesAsyncSolicitAndCallbacks(t *testing.T) {
+	hub := newSignalingHubWithTarget(3)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/ws", hub.handleWS)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws"
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	trs := make([]*cotillartc.PionTransport, 4)
+	postCloseSolicits := make(chan struct{}, 8)
+	var closedFlag sync.Mutex
+	hubClosed := false
+
+	for i := 0; i < 4; i++ {
+		id, _ := cot.NewIdentityFromSeed([]byte(fmt.Sprintf("hub-close-quiesce-peer-%09d", i)))
+		tr := cotillartc.New(id.Address(), nil, func(_ string, data []byte) {
+			pkt, err := cot.UnmarshalPacket(data)
+			if err != nil || pkt == nil || pkt.Port != cot.PortAnchorSolicit {
+				return
+			}
+			closedFlag.Lock()
+			wasClosed := hubClosed
+			closedFlag.Unlock()
+			if wasClosed {
+				select {
+				case postCloseSolicits <- struct{}{}:
+				default:
+				}
+			}
+		})
+		trs[i] = tr
+		defer tr.Close()
+		if _, err := cotillartc.DialSignalingWS(ctx, wsURL, id, tr, nil); err != nil {
+			t.Fatalf("dial peer %d: %v", i, err)
+		}
+	}
+
+	time.Sleep(100 * time.Millisecond)
+
+	// Close 2 anchors and immediately shut down the hub; closeAll() must quiesce all async solicit work.
+	trs[0].Close()
+	trs[1].Close()
+	hub.closeAll()
+
+	closedFlag.Lock()
+	hubClosed = true
+	closedFlag.Unlock()
+
+	// Calling solicitAnchorsOverDataChannel after closeAll must be a strict no-op.
+	hub.solicitAnchorsOverDataChannel()
+	select {
+	case <-postCloseSolicits:
+		t.Fatalf("received PortAnchorSolicit after hub.closeAll() returned")
+	case <-time.After(150 * time.Millisecond):
 	}
 }

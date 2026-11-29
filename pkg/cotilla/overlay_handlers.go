@@ -124,12 +124,17 @@ func (n *Node) shouldSkipDial(addr string) bool {
 }
 
 func (n *Node) initiateWebRTCOffer(rtc WebRTCTransport, targetSign, targetEnc string) {
+	if n.isStopped() || n.Transport == nil || len(n.Transport.Peers()) == 0 {
+		return
+	}
 	sdp, err := rtc.CreateOffer(targetSign)
 	if err != nil {
 		return
 	}
 	sig := WebRTCSignalPayload{Kind: "offer", SDP: sdp}
-	_ = n.sendUnicastPacket(targetSign, targetEnc, PortWebRTCSignal, sig)
+	if err := n.sendUnicastPacket(targetSign, targetEnc, PortWebRTCSignal, sig); err != nil {
+		rtc.ClosePeer(targetSign)
+	}
 }
 
 func (n *Node) handleWebRTCSignal(from string, pkt *Packet, sig *WebRTCSignalPayload) {

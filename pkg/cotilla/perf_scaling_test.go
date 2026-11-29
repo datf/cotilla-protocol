@@ -435,7 +435,7 @@ func TestPerf_MaxHopsAndScaleCapacity(t *testing.T) {
 		}
 	}
 
-	probeTTL := func(ttl int) int {
+	probeTTL := func(ttl, wantHop int) int {
 		for i := range hopSeen {
 			hopSeen[i].Store(0)
 		}
@@ -443,7 +443,14 @@ func TestPerf_MaxHopsAndScaleCapacity(t *testing.T) {
 		env, _ := NewEnvelope(chainNodes[0].ID, roomID, roomKey, plain)
 		pkt, _ := NewGroupPacket(chainNodes[0].ID, BroadcastAddr, chainNodes[0].ChannelHash, 0, roomKey, PortChat, ttl, env)
 		chainNodes[0].broadcastPacketWithFanout(pkt, 2)
-		time.Sleep(80 * time.Millisecond)
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if hopSeen[wantHop].Load() > 0 {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		time.Sleep(40 * time.Millisecond)
 		maxHop := 0
 		for i := 1; i < chainLen; i++ {
 			if hopSeen[i].Load() > 0 {
@@ -453,9 +460,9 @@ func TestPerf_MaxHopsAndScaleCapacity(t *testing.T) {
 		return maxHop
 	}
 
-	maxPrivate := probeTTL(chainCfg.PrivateGroupTTL) // TTL=3 -> reaches 3 hops
-	maxPublic := probeTTL(chainCfg.PublicGroupTTL)   // TTL=6 -> reaches 6 hops
-	maxCap := probeTTL(maxGossipTTL)                 // TTL=20 -> reaches entire 11-hop chain
+	maxPrivate := probeTTL(chainCfg.PrivateGroupTTL, chainCfg.PrivateGroupTTL) // TTL=3 -> reaches 3 hops
+	maxPublic := probeTTL(chainCfg.PublicGroupTTL, chainCfg.PublicGroupTTL)    // TTL=6 -> reaches 6 hops
+	maxCap := probeTTL(maxGossipTTL, chainLen-1)                               // TTL=20 -> reaches entire 11-hop chain
 	for _, n := range chainNodes {
 		n.StopMeshSupervisor()
 	}

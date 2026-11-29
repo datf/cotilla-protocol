@@ -421,6 +421,7 @@ func (n *Node) handleMemberCommit(ch *ChannelState, commit *EpochCommit) {
 			ch.pendingCommits[commit.EpochID] = commit
 		}
 		n.mu.Unlock()
+		n.triggerCatchUpForChannel(ch.RoomID)
 		return
 	}
 	if commit.EpochID <= ch.currentEpoch && ch.currentEpoch > 0 {

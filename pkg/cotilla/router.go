@@ -2,6 +2,7 @@ package cotilla
 
 import (
 	"encoding/json"
+	"errors"
 	mrand "math/rand/v2"
 )
 
@@ -352,16 +353,27 @@ func (n *Node) broadcastPacketWithFanout(p *Packet, fanout int) {
 
 func (n *Node) fanoutRaw(data []byte, p *Packet, fanout int) error {
 	targets := n.selectForwardTargets("", p, fanout)
+	sent := 0
 	if len(targets) == 0 && p.ChannelHash == 0 {
 		for _, peer := range n.Transport.Peers() {
 			if peer != n.Address() {
-				_ = n.Transport.Send(peer, data)
+				if n.Transport.Send(peer, data) == nil {
+					sent++
+				}
 			}
+		}
+		if sent == 0 {
+			return errors.New("cotilla: no connected peers to forward packet")
 		}
 		return nil
 	}
 	for _, t := range targets {
-		_ = n.Transport.Send(t, data)
+		if n.Transport.Send(t, data) == nil {
+			sent++
+		}
+	}
+	if sent == 0 {
+		return errors.New("cotilla: no connected peers to forward packet")
 	}
 	return nil
 }

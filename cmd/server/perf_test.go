@@ -185,3 +185,57 @@ func TestPerf_SignalingServer_ReconnectOnZeroPeers(t *testing.T) {
 	srv.Close()
 	baseG.AssertSettled(t, 12, 4*time.Second)
 }
+
+// TestSignaling_ZeroPeerReconnectNoDeadOfferStall verifies that isolating a peer to 0 active
+// connections does not poison pending WebRTC offers for defaultPendingOfferTTL (3s); the peer
+// must reconnect via signaling and restore >= 2 mesh links well under 2.5s.
+func TestSignaling_ZeroPeerReconnectNoDeadOfferStall(t *testing.T) {
+	hub := newSignalingHubWithTarget(3)
+	supCtx, supCancel := context.WithCancel(context.Background())
+	defer supCancel()
+	hub.startSupervisor(supCtx, 250*time.Millisecond)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/ws", hub.handleWS)
+	mux.HandleFunc("/health", hub.handleHealth)
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	defer hub.closeAll()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws"
+	opts := turnoverPeerOpts{markAnchors: true, reconnectOnDeficit: true, reconnectOnSolicit: true}
+
+	roomKey, _ := cot.GenerateRoomKey()
+	roomID := "fast-reconn-room"
+	a1 := newTurnoverPeer(t, "A1", "seed-fast-reconn-A1", roomID, roomKey, wsURL, true, nil, opts)
+	if err := a1.connectSignaling(); err != nil {
+		t.Fatalf("A1 connect: %v", err)
+	}
+	invB, _ := a1.node.CreateChannelInvite(15 * time.Minute)
+	invC, _ := a1.node.CreateChannelInvite(15 * time.Minute)
+	invD, _ := a1.node.CreateChannelInvite(15 * time.Minute)
+	b1 := newTurnoverPeer(t, "B1", "seed-fast-reconn-B1", roomID, roomKey, wsURL, false, invB, opts)
+	c1 := newTurnoverPeer(t, "C1", "seed-fast-reconn-C1", roomID, roomKey, wsURL, false, invC, opts)
+	d1 := newTurnoverPeer(t, "D1", "seed-fast-reconn-D1", roomID, roomKey, wsURL, false, invD, opts)
+	_ = b1.connectSignaling()
+	_ = c1.connectSignaling()
+	_ = d1.connectSignaling()
+	defer a1.leave()
+	defer b1.leave()
+	defer c1.leave()
+	defer d1.leave()
+
+	waitForAllChannelPeers(t, roomID, []*turnoverPeer{a1, b1, c1, d1}, 2, 15*time.Second)
+
+	d1.node.SetFallbackMode(true)
+	start := time.Now()
+	for _, p := range d1.tr.Peers() {
+		d1.tr.ClosePeer(p)
+		d1.node.RemovePeer(p)
+	}
+	// Must recover strictly faster than defaultPendingOfferTTL (3s) — proves zero dead-offer stall.
+	waitForCondition(t, 2500*time.Millisecond, "D1 reconnected without 3s dead-offer stall", func() bool {
+		return len(d1.tr.Peers()) >= 2
+	})
+	t.Logf("D1 zero-peer reconnect completed in %v", time.Since(start))
+}

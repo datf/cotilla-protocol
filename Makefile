@@ -41,7 +41,7 @@ endif
 	bootstrap bootstrap-singlefile bootstrap-svelte svelte-bundle svelte-build \
 	fyne fyne-test \
 	release-bin release-wasm release-clib \
-	fmt-check vet test tests perf vendor vuln run tidy clean \
+	fmt-check vet race test tests checks perf vendor vuln run tidy clean \
 	testbench testbench-up testbench-down testbench-test testbench-fyne
 
 all: vendor wasm web clib bins bootstrap svelte-bundle
@@ -235,7 +235,9 @@ vet:
 test: bootstrap
 	$(GO) test ./...
 
-tests: test perf testbench
+## race: run race condition detector
+race:
+	$(GO) test -race -short -count=1 ./internal/perfcheck ./pkg/cotilla ./pkg/cotillartc ./cmd/server ./cmd/seeder ./cmd/node
 
 ## perf: run full performance, capacity, hop-limit, island-prevention, and Go 1.27 goroutineleak suites
 perf:
@@ -278,6 +280,10 @@ testbench-fyne:
 		$(MAKE) -C testbench test-fyne || status=$$?; \
 		$(MAKE) -C testbench down; \
 		exit $$status
+
+checks: fmt-check vuln vet
+
+tests: checks test perf race testbench
 
 clean:
 	rm -rf $(DIST) bin bootstrap $(WEB_SRC)/cotilla.wasm $(WEB_SRC)/wasm_exec.js cotilla-bootstrap/dist cotilla-bootstrap/src/vendor cotilla-bootstrap/cotilla.wasm svelte/dist-singlefile svelte/static svelte/build

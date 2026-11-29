@@ -29,6 +29,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -80,6 +81,8 @@ type signalingHub struct {
 	lastQueryAt    time.Time
 	lastRegisterTS map[string]int64
 	replayWindow   time.Duration // default: 5 minutes
+	closed         atomic.Bool
+	bgWG           sync.WaitGroup
 }
 
 func newSignalingHub() *signalingHub {
@@ -208,10 +211,17 @@ func (h *signalingHub) handlePeerOpen(peerAddr string) {
 }
 
 func (h *signalingHub) handlePeerClose(peerAddr string) {
+	if h.closed.Load() {
+		return
+	}
 	// Signaling server never dials disconnected clients back from passive view; clients reconnect via /ws.
 	h.node.Overlay().RemoveActive(peerAddr, false)
 
 	h.mu.Lock()
+	if h.closed.Load() {
+		h.mu.Unlock()
+		return
+	}
 	wasAnchor := h.anchorPool[peerAddr]
 	delete(h.anchorPool, peerAddr)
 	if wasAnchor {
@@ -227,16 +237,27 @@ func (h *signalingHub) handlePeerClose(peerAddr string) {
 			}
 		}
 	}
-	needReplenish := len(h.anchorPool) < h.targetPool
+	needReplenish := len(h.anchorPool) < h.targetPool && !h.closed.Load()
 	h.mu.Unlock()
 
 	if needReplenish {
-		go h.solicitAnchorsOverDataChannel()
+		h.bgWG.Add(1)
+		go func() {
+			defer h.bgWG.Done()
+			h.solicitAnchorsOverDataChannel()
+		}()
 	}
 }
 
 func (h *signalingHub) solicitAnchorsOverDataChannel() {
+	if h.closed.Load() {
+		return
+	}
 	h.mu.Lock()
+	if h.closed.Load() {
+		h.mu.Unlock()
+		return
+	}
 	needed := h.targetPool - len(h.anchorPool)
 	if needed <= 0 {
 		h.mu.Unlock()
@@ -253,6 +274,9 @@ func (h *signalingHub) solicitAnchorsOverDataChannel() {
 	}
 	h.mu.Unlock()
 
+	if h.closed.Load() {
+		return
+	}
 	h.node.SolicitAnchors(needed, allAnchors)
 }
 
@@ -287,12 +311,14 @@ func (h *signalingHub) pruneLastRegisterTSLocked() {
 }
 
 func (h *signalingHub) closeAll() {
+	h.closed.Store(true)
 	if h.node != nil {
 		h.node.StopMeshSupervisor()
 	}
 	if h.transport != nil {
 		h.transport.Close()
 	}
+	h.bgWG.Wait()
 }
 
 func (h *signalingHub) handleWS(w http.ResponseWriter, r *http.Request) {

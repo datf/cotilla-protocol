@@ -200,6 +200,12 @@ func (n *Node) handlePeerInfo(from string, pi *PeerInfoFrame) {
 	if pi.Invite != nil {
 		inviter = pi.Invite.InviterPub
 	}
+	n.mu.RLock()
+	needWelcomeSync := ch.Kind == ChannelPrivate && !ch.IsAppDist && ch.joinedEpoch == 0
+	n.mu.RUnlock()
+	if needWelcomeSync && pi.SignPub != n.Address() {
+		n.triggerCatchUpForChannel(ch.RoomID)
+	}
 	go n.maybeAdmitMemberInChannel(ch.RoomID, pi.SignPub, pi.KeyPackage, inviter)
 }
 

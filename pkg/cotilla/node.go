@@ -242,7 +242,18 @@ func (n *Node) RemovePeer(addr string) {
 		if n.Hooks.OnPeerLeft != nil {
 			n.Hooks.OnPeerLeft(addr)
 		}
-		go n.repairMeshFromPassive()
+		if !n.isStopped() && n.Transport != nil && len(n.Transport.Peers()) > 0 {
+			go n.repairMeshFromPassive()
+		}
+	}
+}
+
+func (n *Node) isStopped() bool {
+	select {
+	case <-n.supervisorStop:
+		return true
+	default:
+		return false
 	}
 }
 
@@ -569,11 +580,11 @@ func (n *Node) StopMeshSupervisor() {
 }
 
 func (n *Node) superviseMesh() {
-	if n.Transport == nil || n.isEvictedEverywhere(n.Address()) {
+	if n.isStopped() || n.Transport == nil || n.isEvictedEverywhere(n.Address()) {
 		return
 	}
 	n.checkAnchorDeficit()
-	if len(n.overlay.ActivePeers()) < n.Cfg.MinActivePeers {
+	if len(n.Transport.Peers()) > 0 && len(n.overlay.ActivePeers()) < n.Cfg.MinActivePeers {
 		n.repairMeshFromPassive()
 		n.DiscoverPeers()
 	}
@@ -619,6 +630,9 @@ func (n *Node) maintainGroupQuotas() {
 }
 
 func (n *Node) repairMeshFromPassive() {
+	if n.isStopped() || n.Transport == nil || len(n.Transport.Peers()) == 0 {
+		return
+	}
 	needed := make(map[uint32]bool)
 	n.mu.RLock()
 	for _, ch := range n.channels {

@@ -113,10 +113,16 @@ func (n *Node) runExpandingSyncLoop(ch *ChannelState) {
 		ch.syncMutex.Lock()
 		gotResp := !ch.syncLastRespAt.IsZero() && ch.syncLastRespAt.After(start)
 		ch.syncMutex.Unlock()
-		if gotResp {
+		if gotResp && !n.needsMoreEpochSync(ch) {
 			return
 		}
 	}
+}
+
+func (n *Node) needsMoreEpochSync(ch *ChannelState) bool {
+	n.mu.RLock()
+	defer n.mu.RUnlock()
+	return ch.Kind == ChannelPrivate && !ch.IsAppDist && (ch.joinedEpoch == 0 || len(ch.pendingCommits) > 0)
 }
 
 // RequestCatchUpNextBatch sends the next doubling batch of SyncRequest packets for the primary channel.
