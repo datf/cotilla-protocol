@@ -236,7 +236,7 @@ test: bootstrap
 	$(GO) test ./...
 
 ## race: run race condition detector
-race:
+race: bootstrap
 	$(GO) test -race -short -count=1 ./internal/perfcheck ./pkg/cotilla ./pkg/cotillartc ./cmd/server ./cmd/seeder ./cmd/node
 
 ## perf: run full performance, capacity, hop-limit, island-prevention, and Go 1.27 goroutineleak suites
