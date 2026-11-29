@@ -124,6 +124,19 @@ async function waitForSeederReady() {
   );
 }
 
+function messageContainsAllowedHostURL(text, allowedHost) {
+  const matches = text.match(/https?:\/\/[^\s"'<>]+/g) || [];
+  for (const rawUrl of matches) {
+    try {
+      const u = new URL(rawUrl);
+      if (u.hostname === allowedHost) return true;
+    } catch (_) {
+      // ignore unparsable URL candidates
+    }
+  }
+  return false;
+}
+
 function attachStrictObservers(page, label) {
   const state = { pageErrors: [], consoleErrors: [] };
   page.on("pageerror", (err) => {
@@ -134,7 +147,7 @@ function attachStrictObservers(page, label) {
   page.on("console", (msg) => {
     if (msg.type() === "error") {
       const text = msg.text();
-      if (text.includes("ERR_NAME_NOT_RESOLVED") || text.includes("fonts.googleapis.com")) return;
+      if (text.includes("ERR_NAME_NOT_RESOLVED") || messageContainsAllowedHostURL(text, "fonts.googleapis.com")) return;
       console.error(`[${label} ConsoleError] ${text}`);
       state.consoleErrors.push(text);
     }
