@@ -168,6 +168,17 @@ func (n *Node) isEvictedEverywhereLocked(addr string) bool {
 	if addr == "" || len(n.channels) == 0 {
 		return false
 	}
+	if addr == n.Address() {
+		if len(n.dmScopes) > 0 {
+			return false
+		}
+	} else {
+		for _, dm := range n.dmScopes {
+			if dm != nil && dm.PeerAddr == addr {
+				return false
+			}
+		}
+	}
 	for _, ch := range n.channels {
 		if ch.evictedPeers[addr] == 0 {
 			return false

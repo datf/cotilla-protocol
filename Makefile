@@ -42,7 +42,7 @@ endif
 	fyne fyne-test \
 	release-bin release-wasm release-clib \
 	fmt-check vet test tests perf vendor vuln run tidy clean \
-	testbench testbench-up testbench-down testbench-test
+	testbench testbench-up testbench-down testbench-test testbench-fyne
 
 all: vendor wasm web clib bins bootstrap svelte-bundle
 
@@ -269,6 +269,15 @@ testbench-down:
 
 testbench-test:
 	$(MAKE) -C testbench test
+
+testbench-fyne:
+	$(MAKE) -C testbench build
+	$(MAKE) -C testbench down
+	$(MAKE) -C testbench up
+	@status=0; \
+		$(MAKE) -C testbench test-fyne || status=$$?; \
+		$(MAKE) -C testbench down; \
+		exit $$status
 
 clean:
 	rm -rf $(DIST) bin bootstrap $(WEB_SRC)/cotilla.wasm $(WEB_SRC)/wasm_exec.js cotilla-bootstrap/dist cotilla-bootstrap/src/vendor cotilla-bootstrap/cotilla.wasm svelte/dist-singlefile svelte/static svelte/build

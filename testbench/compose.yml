@@ -79,6 +79,66 @@ services:
     networks:
       - cotilla-bench
 
+  fyne-alice:
+    image: cotilla-fyne:testbench
+    container_name: cotilla-fyne-alice
+    environment:
+      - CLIENT_NAME=fyne-alice
+      - SIGNALING_URL=ws://signaling:8080/ws
+      - STUN_URLS=
+      - PORT=8080
+    ports:
+      - "18091:8080"
+    depends_on:
+      - signaling
+    networks:
+      - cotilla-bench
+
+  fyne-bob:
+    image: cotilla-fyne:testbench
+    container_name: cotilla-fyne-bob
+    environment:
+      - CLIENT_NAME=fyne-bob
+      - SIGNALING_URL=ws://signaling:8080/ws
+      - STUN_URLS=
+      - PORT=8080
+    ports:
+      - "18092:8080"
+    depends_on:
+      - signaling
+    networks:
+      - cotilla-bench
+
+  fyne-charlie:
+    image: cotilla-fyne:testbench
+    container_name: cotilla-fyne-charlie
+    environment:
+      - CLIENT_NAME=fyne-charlie
+      - SIGNALING_URL=ws://signaling:8080/ws
+      - STUN_URLS=
+      - PORT=8080
+    ports:
+      - "18093:8080"
+    depends_on:
+      - signaling
+    networks:
+      - cotilla-bench
+
+  fyne-dave:
+    image: cotilla-fyne:testbench
+    container_name: cotilla-fyne-dave
+    environment:
+      - CLIENT_NAME=fyne-dave
+      - SIGNALING_URL=ws://signaling:8080/ws
+      - STUN_URLS=
+      - PORT=8080
+    ports:
+      - "18094:8080"
+    depends_on:
+      - signaling
+    networks:
+      - cotilla-bench
+
 networks:
   cotilla-bench:
     driver: bridge

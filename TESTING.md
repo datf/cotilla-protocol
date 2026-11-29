@@ -99,14 +99,16 @@ Runs:
 The Podman test bench builds static Go binaries, compiles the single-file Svelte bundle and Gzip-WASM bootstrap, and runs isolated containers (`cotilla-signaling`, `cotilla-seeder`, `cotilla-alice`, `cotilla-bob`, `cotilla-charlie`, and headless Chromium `cotilla-browser`) on a private bridge network.
 
 ```bash
-# Full build, up, native runner + Svelte E2E + browser interop E2E, and teardown
+# Full build, up, native runner + Svelte E2E + browser interop E2E + Fyne native client E2E, and teardown
 make testbench
 
 # Granular targets
 make testbench-up                 # Build & start containers
 make testbench-test               # Run 8 native Go containerized scenarios
+make testbench-fyne               # Build, start, run Fyne native client E2E suites (runner-fyne + test_fyne.js), and tear down
 make -C testbench test-svelte     # Run 5 Bootstrap -> Seeder -> Svelte Chromium E2E scenarios
 make -C testbench test-browser    # Run test-svelte + 19 classic Browser & Interop scenarios
+make -C testbench test-fyne       # Run 10 Fyne native scenarios + 5 Svelte/Web + Fyne mixed-mesh scenarios (against running stack)
 make testbench-down               # Stop containers and remove network
 ```
 
@@ -119,3 +121,5 @@ make testbench-down               # Stop containers and remove network
    - 6-client mixed mesh (3 Svelte Chromium + 3 Native Go containers) bidirectional chat & SFrame A/V call.
    - Insecure non-localhost HTTP origin (`isSecureContext === false`): clean bootstrap, 3-peer text chat, and graceful HTTPS/localhost error toasts for call/mic actions.
 3. **Classic Browser & Interop E2E (`testbench/browser/test.js`, 19 scenarios):** Covers burner room creation, mic/VAD, link joining, direct DataChannels, E2EE chat, voice/video streaming, 100 MB large file streaming, 4-client swarm seeding, 6-client mixed mesh (3 web + 3 native), channel invite lineage, spectator lockout, eviction & rogue partition rejection, and multi-room anchor churn survival.
+4. **Native Fyne Client Runner (`testbench/runner-fyne`, 10 scenarios):** Controls 4 containerized pure-Go headless Fyne clients (`cotilla-fyne-alice`..`cotilla-fyne-dave`) running the real `ui.AppShell` + `store.AppState` + `session.Manager`, verifying MLS room creation/invite joining, E2EE chat, on-demand 150 KB attachment + swarm failover, transient disconnect/reconnect catch-up, NAT relaying, Noise_IK 1:1 DM formation & isolation, secondary WebRTC + SFrame A/V DM/group calls, relayed DM chat, key rotation, spectator lockout, and eviction lockout (with DM survival and UI state assertions).
+5. **Svelte/Web + Fyne Mixed-Mesh E2E (`testbench/browser/test_fyne.js`, 5 scenarios):** Verifies 6-client mixed meshes (3 Seeded Svelte Chromium + 3 Fyne Native, and 3 Classic Web Chromium + 3 Fyne Native): bidirectional chat, unique-seed cross-client on-demand attachments & swarm failover, bidirectional Svelte ↔ Fyne 1:1 DM isolation, 6-client SFrame Opus+VP8 A/V calls, cross-client MLS rotation/delegation/spectator lockout/eviction & rogue immunity, and disconnect/refresh resilience.

@@ -185,6 +185,11 @@ func (n *Node) isAdmissionCoordinatorInChannel(channelID string) bool {
 			if node == nil || node.Blank || node.SignPubHex == "" || ch.evictedPeers[node.SignPubHex] > 0 {
 				continue
 			}
+			if kp := ch.peerKeyPackages[node.SignPubHex]; kp != nil &&
+				ch.admittedInitKeys[node.SignPubHex] != ([32]byte{}) &&
+				ch.admittedInitKeys[node.SignPubHex] != kp.InitKey {
+				continue
+			}
 			if primaryAddr == "" {
 				primaryAddr = node.SignPubHex
 				if primaryAddr == n.Address() {

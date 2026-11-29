@@ -261,7 +261,9 @@ func (n *Node) recordPeerKeyPackage(ch *ChannelState, pi *PeerInfoFrame) {
 		return
 	}
 	if ch.mlsGroup != nil && ch.mlsGroup.FindLeafByAddress(pi.SignPub) != -1 && ch.admittedInitKeys[pi.SignPub] == ([32]byte{}) {
-		if ch.peerKeyPackages[pi.SignPub] == nil {
+		if prev := ch.peerKeyPackages[pi.SignPub]; prev != nil {
+			ch.admittedInitKeys[pi.SignPub] = prev.InitKey
+		} else {
 			ch.admittedInitKeys[pi.SignPub] = pi.KeyPackage.InitKey
 		}
 	}
