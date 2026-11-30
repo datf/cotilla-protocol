@@ -238,10 +238,12 @@ func (h *signalingHub) handlePeerClose(peerAddr string) {
 		}
 	}
 	needReplenish := len(h.anchorPool) < h.targetPool && !h.closed.Load()
+	if needReplenish {
+		h.bgWG.Add(1)
+	}
 	h.mu.Unlock()
 
 	if needReplenish {
-		h.bgWG.Add(1)
 		go func() {
 			defer h.bgWG.Done()
 			h.solicitAnchorsOverDataChannel()
@@ -311,7 +313,9 @@ func (h *signalingHub) pruneLastRegisterTSLocked() {
 }
 
 func (h *signalingHub) closeAll() {
+	h.mu.Lock()
 	h.closed.Store(true)
+	h.mu.Unlock()
 	if h.node != nil {
 		h.node.StopMeshSupervisor()
 	}

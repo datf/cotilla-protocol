@@ -382,9 +382,13 @@ func (n *Node) sendGroupPacket(ch *ChannelState, to string, port Port, body any)
 	if ch == nil {
 		return nil
 	}
+	n.mu.RLock()
 	key, epoch := ch.activeKeyAndEpoch()
-	ttl := n.Cfg.GroupTTL(ch.Kind)
-	p, err := NewGroupPacket(n.ID, to, ch.ChannelHash, epoch, key, port, ttl, body)
+	chHash := ch.ChannelHash
+	kind := ch.Kind
+	n.mu.RUnlock()
+	ttl := n.Cfg.GroupTTL(kind)
+	p, err := NewGroupPacket(n.ID, to, chHash, epoch, key, port, ttl, body)
 	if err != nil {
 		return err
 	}

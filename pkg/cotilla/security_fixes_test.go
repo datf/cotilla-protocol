@@ -461,7 +461,12 @@ func TestSecurity_H3_ReconnectF5ReAdmittedAndOutOfOrderWelcome(t *testing.T) {
 	if err := alice.InitGenesisEpoch(); err != nil {
 		t.Fatalf("InitGenesisEpoch failed: %v", err)
 	}
-	time.Sleep(120 * time.Millisecond)
+	for start := time.Now(); time.Since(start) < 2*time.Second; {
+		if bob.CurrentEpoch() > 0 && charlie.CurrentEpoch() > 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 
 	if bob.CurrentEpoch() == 0 || charlie.CurrentEpoch() == 0 {
 		t.Fatalf("initial admission failed: alice=%d bob=%d charlie=%d", alice.CurrentEpoch(), bob.CurrentEpoch(), charlie.CurrentEpoch())

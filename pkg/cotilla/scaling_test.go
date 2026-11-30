@@ -742,7 +742,12 @@ func TestLateJoin_AdmittedMemberReceivesActiveEpochKey_UnadmittedLockedOut(t *te
 	}
 	commitData := mustMarshalGroupPacket(t, alice, PortEpochCommit, commit)
 	trAlice.Send(bob.Address(), commitData)
-	time.Sleep(30 * time.Millisecond)
+	for start := time.Now(); time.Since(start) < 2*time.Second; {
+		if alice.CurrentEpoch() == 1 && bob.CurrentEpoch() == 1 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 
 	if alice.CurrentEpoch() != 1 || bob.CurrentEpoch() != 1 {
 		t.Fatalf("expected both at epoch 1, got alice=%d bob=%d", alice.CurrentEpoch(), bob.CurrentEpoch())
@@ -1187,14 +1192,23 @@ func TestEvictionLineage_RogueGroupPartition_NoReAdmittance(t *testing.T) {
 	t.Log("SUCCESS: OG group remained securely isolated on Epoch 2, rogue invites rejected, unauthorized commits dropped, Charlie never re-admitted!")
 }
 
+func nodeRoomKey(n *Node) RoomKey {
+	n.mu.RLock()
+	defer n.mu.RUnlock()
+	return n.RoomKey
+}
+
 func mustMarshalGroupPacket(t *testing.T, sender *Node, port Port, body any) []byte {
 	t.Helper()
+	sender.mu.RLock()
 	key := sender.BootstrapKey
 	epoch := int64(0)
 	if port != PortEpochCommit && port != PortGroupPeerInfo {
 		key, epoch = sender.activeKeyAndEpoch()
 	}
-	pkt, err := NewGroupPacket(sender.ID, BroadcastAddr, sender.ChannelHash, epoch, key, port, 3, body)
+	chHash := sender.ChannelHash
+	sender.mu.RUnlock()
+	pkt, err := NewGroupPacket(sender.ID, BroadcastAddr, chHash, epoch, key, port, 3, body)
 	if err != nil {
 		t.Fatalf("NewGroupPacket failed: %v", err)
 	}
@@ -1292,7 +1306,7 @@ func TestMLS_PFS_PCS_StrictEpochIsolation(t *testing.T) {
 	}
 
 	// Verify Bob (joined at Epoch 2) cannot decrypt M1 or download F1, and SyncRequest does not return M1 or F1
-	if _, err := env1.Decrypt(bob.RoomKey); err == nil {
+	if _, err := env1.Decrypt(nodeRoomKey(bob)); err == nil {
 		t.Fatal("cryptographic violation: Bob decrypted pre-join Epoch 1 message M1!")
 	}
 	bob.HandleWire(alice.Address(), mustMarshalGroupPacket(t, alice, PortAttachMeta, metaF1))
@@ -1356,10 +1370,10 @@ func TestMLS_PFS_PCS_StrictEpochIsolation(t *testing.T) {
 	}
 
 	// Charlie tries to direct-decrypt env1 & env2 with his current room key: MUST FAIL
-	if _, err := env1.Decrypt(charlie.RoomKey); err == nil {
+	if _, err := env1.Decrypt(nodeRoomKey(charlie)); err == nil {
 		t.Fatalf("cryptographic failure: late-joining charlie successfully decrypted pre-join Epoch 1 message!")
 	}
-	_, err = env2.Decrypt(charlie.RoomKey)
+	_, err = env2.Decrypt(nodeRoomKey(charlie))
 	if err == nil {
 		t.Fatalf("cryptographic failure: late-joining charlie successfully decrypted pre-join Epoch 2 message!")
 	}
@@ -1615,7 +1629,7 @@ func TestMLS_PFS_PCS_StrictEpochIsolation(t *testing.T) {
 	}
 
 	// Charlie direct-decrypt test MUST FAIL
-	_, err = env5.Decrypt(charlie.RoomKey)
+	_, err = env5.Decrypt(nodeRoomKey(charlie))
 	if err == nil {
 		t.Fatalf("security violation: evicted charlie successfully decrypted env5 ciphertext!")
 	}
@@ -1830,16 +1844,21 @@ func TestMLS_EvictedEviction_Scenario(t *testing.T) {
 	if err != nil {
 		t.Fatalf("C failed to send message: %v", err)
 	}
-	time.Sleep(50 * time.Millisecond)
 
-	mu.Lock()
 	aGotC2 := false
-	for _, m := range msgsA {
-		if strings.Contains(m, msgC2) {
-			aGotC2 = true
+	for start := time.Now(); time.Since(start) < 2*time.Second && !aGotC2; {
+		mu.Lock()
+		for _, m := range msgsA {
+			if strings.Contains(m, msgC2) {
+				aGotC2 = true
+				break
+			}
+		}
+		mu.Unlock()
+		if !aGotC2 {
+			time.Sleep(10 * time.Millisecond)
 		}
 	}
-	mu.Unlock()
 	if !aGotC2 {
 		t.Fatalf("A did not receive C's message after PeerInfo broadcast")
 	}
@@ -1910,22 +1929,28 @@ func TestMLS_EvictedEviction_Scenario(t *testing.T) {
 	if err != nil {
 		t.Fatalf("C failed to send message: %v", err)
 	}
-	time.Sleep(50 * time.Millisecond)
 
-	mu.Lock()
 	cGotA3 := false
-	for _, m := range msgsC {
-		if strings.Contains(m, msgA3) {
-			cGotA3 = true
-		}
-	}
 	aGotC3 := false
-	for _, m := range msgsA {
-		if strings.Contains(m, msgC3) {
-			aGotC3 = true
+	for start := time.Now(); time.Since(start) < 2*time.Second && (!cGotA3 || !aGotC3); {
+		mu.Lock()
+		for _, m := range msgsC {
+			if strings.Contains(m, msgA3) {
+				cGotA3 = true
+				break
+			}
+		}
+		for _, m := range msgsA {
+			if strings.Contains(m, msgC3) {
+				aGotC3 = true
+				break
+			}
+		}
+		mu.Unlock()
+		if !cGotA3 || !aGotC3 {
+			time.Sleep(10 * time.Millisecond)
 		}
 	}
-	mu.Unlock()
 	if !cGotA3 || !aGotC3 {
 		t.Fatalf("A and C could not chat after B's rogue eviction attempts: cGotA3=%v, aGotC3=%v", cGotA3, aGotC3)
 	}

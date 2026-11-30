@@ -380,7 +380,9 @@ func (n *Node) handleWelcomeCommit(ch *ChannelState, commit *EpochCommit) {
 	if err != nil || grp.GroupID != ch.RoomID {
 		return
 	}
-	n.installWelcomeGroup(ch, grp, commit)
+	if !n.installWelcomeGroup(ch, grp, commit) {
+		return
+	}
 	n.notifyCallEpochTransition(ch.RoomID, "")
 	if n.Hooks.OnEpochCommit != nil {
 		n.Hooks.OnEpochCommit(commit)
@@ -389,7 +391,7 @@ func (n *Node) handleWelcomeCommit(ch *ChannelState, commit *EpochCommit) {
 	go n.checkPendingAdmissionsInChannel(ch.RoomID)
 }
 
-func (n *Node) installWelcomeGroup(ch *ChannelState, grp *MLSGroup, commit *EpochCommit) {
+func (n *Node) installWelcomeGroup(ch *ChannelState, grp *MLSGroup, commit *EpochCommit) bool {
 	var newKey RoomKey
 	appKey := grp.ApplicationSecretBytes()
 	copy(newKey[:], appKey[:])
@@ -397,6 +399,11 @@ func (n *Node) installWelcomeGroup(ch *ChannelState, grp *MLSGroup, commit *Epoc
 
 	n.mu.Lock()
 	defer n.mu.Unlock()
+	// Re-check under n.mu.Lock() to prevent TOCTOU from concurrent/duplicate Welcomes
+	// (e.g. live PortEpochCommit + PortSyncRes) overwriting or regressing an admitted epoch.
+	if ch.joinedEpoch != 0 || (ch.currentEpoch > 0 && commit.EpochID <= ch.currentEpoch) {
+		return false
+	}
 	ch.mlsGroup = grp
 	ch.joinedEpoch = commit.EpochID
 	ch.currentEpoch = commit.EpochID
@@ -409,6 +416,7 @@ func (n *Node) installWelcomeGroup(ch *ChannelState, grp *MLSGroup, commit *Epoc
 	n.syncMemberJoinEpochsFromTreeLocked(ch)
 	appendCommitHistoryLocked(ch, commit)
 	n.drainPendingCommitsLocked(ch)
+	return true
 }
 
 func (n *Node) handleMemberCommit(ch *ChannelState, commit *EpochCommit) {
