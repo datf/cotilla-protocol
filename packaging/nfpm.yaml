@@ -1,0 +1,100 @@
+name: "cotilla"
+arch: "${GOARCH}"
+platform: "linux"
+version: "${VERSION}"
+maintainer: "datf <https://github.com/datf/cotilla-protocol>"
+description: "Cotilla ephemeral, zero-knowledge WebRTC signaling gateway server"
+homepage: "https://github.com/datf/cotilla-protocol"
+license: "MIT"
+
+depends:
+  - ca-certificates
+
+contents:
+  - src: ../dist/pkg-stage/cotilla-server
+    dst: /usr/local/bin/cotilla-server
+    file_info:
+      mode: 0755
+
+  - dst: /etc/cotilla
+    type: dir
+    file_info:
+      owner: root
+      group: cotilla
+      mode: 0750
+
+  - src: ./cotilla.conf
+    dst: /etc/cotilla/cotilla.conf
+    type: config|noreplace
+    file_info:
+      owner: root
+      group: cotilla
+      mode: 0640
+
+  - dst: /var/cotilla
+    type: dir
+    file_info:
+      owner: cotilla
+      group: cotilla
+      mode: 0750
+
+  - src: ../dist/pkg-stage/index.html
+    dst: /var/cotilla/index.html
+    type: config|noreplace
+    file_info:
+      owner: cotilla
+      group: cotilla
+      mode: 0644
+
+  # systemd unit (Debian, RPM, Arch Linux)
+  - src: ./cotilla.service
+    dst: /etc/systemd/system/cotilla.service
+    packager: deb
+    file_info:
+      mode: 0644
+  - src: ./cotilla.service
+    dst: /etc/systemd/system/cotilla.service
+    packager: rpm
+    file_info:
+      mode: 0644
+  - src: ./cotilla.service
+    dst: /etc/systemd/system/cotilla.service
+    packager: archlinux
+    file_info:
+      mode: 0644
+
+  # OpenRC init script (Alpine Linux)
+  - src: ./cotilla.initd
+    dst: /etc/init.d/cotilla
+    packager: apk
+    file_info:
+      mode: 0755
+
+overrides:
+  deb:
+    scripts:
+      preinstall: ./scripts/preinstall.sh
+      postinstall: ./scripts/postinstall-systemd.sh
+      preremove: ./scripts/preremove-systemd.sh
+      postremove: ./scripts/postremove-systemd.sh
+  rpm:
+    scripts:
+      preinstall: ./scripts/preinstall.sh
+      postinstall: ./scripts/postinstall-systemd.sh
+      preremove: ./scripts/preremove-systemd.sh
+      postremove: ./scripts/postremove-systemd.sh
+  archlinux:
+    scripts:
+      preinstall: ./scripts/preinstall.sh
+      postinstall: ./scripts/postinstall-systemd.sh
+      preremove: ./scripts/preremove-systemd.sh
+      postremove: ./scripts/postremove-systemd.sh
+  apk:
+    scripts:
+      preinstall: ./scripts/preinstall.sh
+      postinstall: ./scripts/postinstall-apk.sh
+      preremove: ./scripts/preremove-apk.sh
+
+apk:
+  scripts:
+    postupgrade: ./scripts/postinstall-apk.sh

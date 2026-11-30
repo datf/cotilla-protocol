@@ -67,7 +67,7 @@ jobs:
         uses: actions/checkout@v7
 
       - name: Run ShellCheck on shell scripts
-        run: shellcheck scripts/*.sh
+        run: shellcheck scripts/*.sh packaging/scripts/*.sh
 
   yaml-json-lint:
     name: Lint (YAML & JSON)
@@ -80,7 +80,7 @@ jobs:
         run: |
           python3 -c '
           import glob, json, yaml
-          for f in sorted(glob.glob(".github/**/*.yml", recursive=True) + glob.glob(".github/**/*.yaml", recursive=True)):
+          for f in sorted(glob.glob(".github/**/*.yml", recursive=True) + glob.glob(".github/**/*.yaml", recursive=True) + ["packaging/nfpm.yaml"]):
               with open(f) as fp:
                   yaml.safe_load(fp)
               print("YAML OK:", f)

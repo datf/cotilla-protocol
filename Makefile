@@ -40,7 +40,7 @@ endif
 .PHONY: all init submodules wasm web clib server seeder node bins \
 	bootstrap bootstrap-singlefile bootstrap-svelte svelte-bundle svelte-build \
 	fyne fyne-test \
-	release-bin release-wasm release-clib \
+	release-bin release-wasm release-clib package \
 	fmt-check vet race test tests checks perf vendor vuln run tidy clean \
 	testbench testbench-up testbench-down testbench-test testbench-fyne
 
@@ -216,6 +216,14 @@ release-clib: clib
 		tar -C "$(RELEASE_DIST)/stage-clib" -czf "$(RELEASE_DIST)/$$base.tar.gz" "$$base"; \
 	fi; \
 	rm -rf "$(RELEASE_DIST)/stage-clib"
+
+## package: build Linux server packages (deb, rpm, archlinux, apk) via packaging/Makefile
+package:
+	$(MAKE) -C packaging \
+		VERSION="$(VERSION)" COMMIT="$(COMMIT)" BUILD_DATE="$(BUILD_DATE)" \
+		$(if $(PACKAGER),PACKAGER="$(PACKAGER)") \
+		$(if $(GOARCH),GOARCH="$(GOARCH)") \
+		$(if $(BOOTSTRAP_HTML),BOOTSTRAP_HTML="$(BOOTSTRAP_HTML)")
 
 ## fmt-check: verify all Go files are formatted with gofmt
 fmt-check:

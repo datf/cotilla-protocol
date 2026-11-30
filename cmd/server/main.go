@@ -500,12 +500,25 @@ func withWasmMime(next http.Handler) http.Handler {
 	})
 }
 
+func newWebHandler(webPath string) http.Handler {
+	if info, err := os.Stat(webPath); err == nil && !info.IsDir() {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/" && r.URL.Path != "/index.html" {
+				http.NotFound(w, r)
+				return
+			}
+			http.ServeFile(w, r, webPath)
+		})
+	}
+	return withWasmMime(http.FileServer(http.Dir(webPath)))
+}
+
 func runServer(ctx context.Context, addr string, webDir string, minAnchors, introAnchors int, stunURLs []string) error {
-	ln, err := net.Listen("tcp", addr)
+	listeners, err := openListeners(addr)
 	if err != nil {
 		return err
 	}
-	return runServerWithListenerAndSTUN(ctx, ln, webDir, minAnchors, introAnchors, stunURLs)
+	return runServerWithListenersAndSTUN(ctx, listeners, webDir, minAnchors, introAnchors, stunURLs)
 }
 
 func runServerWithListener(ctx context.Context, ln net.Listener, webDir string, minAnchors, introAnchors int) error {
@@ -513,15 +526,17 @@ func runServerWithListener(ctx context.Context, ln net.Listener, webDir string, 
 }
 
 func runServerWithListenerAndSTUN(ctx context.Context, ln net.Listener, webDir string, minAnchors, introAnchors int, stunURLs []string) error {
+	return runServerWithListenersAndSTUN(ctx, []net.Listener{ln}, webDir, minAnchors, introAnchors, stunURLs)
+}
+
+func runServerWithListenersAndSTUN(ctx context.Context, listeners []net.Listener, webPath string, minAnchors, introAnchors int, stunURLs []string) error {
 	hub := newSignalingHubWithConfig(minAnchors, introAnchors, stunURLs)
 	hub.startSupervisor(ctx, defaultAnchorQueryPeriod)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/ws", hub.handleWS)
 	mux.HandleFunc("/health", hub.handleHealth)
-
-	fs := http.FileServer(http.Dir(webDir))
-	mux.Handle("/", withWasmMime(fs))
+	mux.Handle("/", newWebHandler(webPath))
 
 	srv := &http.Server{
 		Handler: mux,
@@ -541,14 +556,33 @@ func runServerWithListenerAndSTUN(ctx context.Context, ln net.Listener, webDir s
 		close(shutdownDone)
 	}()
 
-	log.Printf("Cotilla zero-knowledge WebRTC signaling gateway running on %s (min-anchors=%d, intro-anchors=%d)", ln.Addr().String(), hub.targetPool, hub.introFanout)
-	if _, err := os.Stat(webDir); err != nil {
-		log.Printf("warning: web dir %q not found", webDir)
+	bound := make([]string, 0, len(listeners))
+	for _, ln := range listeners {
+		bound = append(bound, ln.Addr().String())
+	}
+	log.Printf("Cotilla zero-knowledge WebRTC signaling gateway running on %s (min-anchors=%d, intro-anchors=%d)", strings.Join(bound, ", "), hub.targetPool, hub.introFanout)
+	if _, err := os.Stat(webPath); err != nil {
+		log.Printf("warning: web path %q not found", webPath)
 	}
 
-	err := srv.Serve(ln)
-	if err != nil && !errors.Is(err, http.ErrServerClosed) {
-		return err
+	errCh := make(chan error, len(listeners))
+	var serveWG sync.WaitGroup
+	for _, ln := range listeners {
+		serveWG.Add(1)
+		go func(l net.Listener) {
+			defer serveWG.Done()
+			if err := srv.Serve(l); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				errCh <- err
+			}
+		}(ln)
+	}
+
+	serveWG.Wait()
+	close(errCh)
+	for err := range errCh {
+		if err != nil {
+			return err
+		}
 	}
 	<-shutdownDone
 	return nil
@@ -556,9 +590,10 @@ func runServerWithListenerAndSTUN(ctx context.Context, ln net.Listener, webDir s
 
 func main() {
 	showVersion := flag.Bool("version", false, "print build version and exit")
-	addr := flag.String("addr", ":8080", "listen address")
-	webDir := flag.String("web", "dist/web", "directory of static client assets")
-	defaultSTUN := "stun:stun.l.google.com:19302"
+	configPath := flag.String("config", "", "optional path to server configuration file")
+	addr := flag.String("addr", defaultListenAddr, "listen address(es), comma-separated")
+	webPath := flag.String("web", defaultWebPath, "directory of static client assets or path to single HTML file")
+	defaultSTUN := defaultSTUNServer
 	if envSTUN, ok := os.LookupEnv("COTILLA_STUN"); ok {
 		defaultSTUN = envSTUN
 	}
@@ -573,19 +608,31 @@ func main() {
 		return
 	}
 
-	if *pprofAddr != "" {
-		go startPprofServer(*pprofAddr)
+	explicitlySet := make(map[string]bool)
+	flag.Visit(func(f *flag.Flag) {
+		explicitlySet[f.Name] = true
+	})
+
+	cfg, err := resolveServerConfig(*configPath, explicitlySet, serverConfig{
+		Addr:         *addr,
+		Web:          *webPath,
+		STUN:         *stunServer,
+		MinAnchors:   *minAnchors,
+		IntroAnchors: *introAnchors,
+		Pprof:        *pprofAddr,
+	})
+	if err != nil {
+		log.Fatalf("config error: %v", err)
 	}
 
-	var stunURLs []string
-	if *stunServer != "" {
-		stunURLs = []string{*stunServer}
+	if cfg.Pprof != "" {
+		go startPprofServer(cfg.Pprof)
 	}
 
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 
-	if err := runServer(ctx, *addr, *webDir, *minAnchors, *introAnchors, stunURLs); err != nil {
+	if err := runServer(ctx, cfg.Addr, cfg.Web, cfg.MinAnchors, cfg.IntroAnchors, parseSTUNList(cfg.STUN)); err != nil {
 		log.Fatalf("server error: %v", err)
 	}
 }

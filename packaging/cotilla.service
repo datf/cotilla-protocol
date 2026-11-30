@@ -1,0 +1,22 @@
+[Unit]
+Description=Cotilla Zero-Knowledge WebRTC Signaling Gateway
+Documentation=https://github.com/datf/cotilla-protocol
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=cotilla
+Group=cotilla
+ExecStart=/usr/local/bin/cotilla-server -config /etc/cotilla/cotilla.conf
+Restart=on-failure
+RestartSec=5s
+
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadOnlyPaths=/etc/cotilla /var/cotilla
+
+[Install]
+WantedBy=multi-user.target

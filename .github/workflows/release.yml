@@ -117,10 +117,68 @@ jobs:
           path: dist/release/cotilla-clib-*
           if-no-files-found: error
 
+  package-linux:
+    name: Package Linux (${{ matrix.packager }}/${{ matrix.goarch }})
+    needs: [releases-matrix, release-wasm]
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        packager: [deb, rpm, archlinux, apk]
+        goarch: [amd64, arm64]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          submodules: true
+
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: 'go.mod'
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version-file: 'cotilla-bootstrap/package.json'
+
+      - name: Download Linux binary archive
+        uses: actions/download-artifact@v8
+        with:
+          name: bin-linux-${{ matrix.goarch }}
+          path: dist/bin
+
+      - name: Download WASM package artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: wasm-artifacts
+          path: dist/wasm-artifacts
+
+      - name: Install nfpm
+        run: |
+          go install github.com/goreleaser/nfpm/v2/cmd/nfpm@latest
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      - name: Build ${{ matrix.packager }} package
+        env:
+          VERSION: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.version }}
+        run: |
+          make package \
+            PACKAGER="${{ matrix.packager }}" \
+            GOARCH="${{ matrix.goarch }}" \
+            VERSION="${VERSION}"
+
+      - name: Upload Linux package artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: pkg-${{ matrix.packager }}-${{ matrix.goarch }}
+          path: dist/packages/*
+          if-no-files-found: error
+
   publish-release:
     name: Publish GitHub Release Assets
     runs-on: ubuntu-latest
-    needs: [releases-matrix, release-wasm, release-clib]
+    needs: [releases-matrix, release-wasm, release-clib, package-linux]
     permissions:
       contents: write
     steps:

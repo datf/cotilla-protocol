@@ -1,0 +1,22 @@
+#!/sbin/openrc-run
+
+name="cotilla"
+description="Cotilla Zero-Knowledge WebRTC Signaling Gateway"
+
+cfgfile="/etc/cotilla/cotilla.conf"
+command="/usr/local/bin/cotilla-server"
+command_args="-config ${cfgfile}"
+command_user="cotilla:cotilla"
+command_background="true"
+pidfile="/run/${RC_SVCNAME}.pid"
+output_log="/var/log/cotilla/cotilla.log"
+error_log="/var/log/cotilla/cotilla.log"
+
+depend() {
+	need net
+	after firewall
+}
+
+start_pre() {
+	checkpath --directory --owner cotilla:cotilla --mode 0750 /var/log/cotilla
+}
