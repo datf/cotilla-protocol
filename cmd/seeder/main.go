@@ -434,7 +434,14 @@ func (d *SeederDaemon) bootstrapLoop(ctx context.Context) {
 			}
 		}
 
-		serverAddr, err := cotillartc.DialSignalingWS(ctx, d.signalingURL, d.id, d.transport, d.node)
+		serverAddr, err := cotillartc.DialSignalingWS(
+			ctx,
+			d.signalingURL,
+			d.id,
+			d.transport,
+			d.node,
+			cotillartc.WithUserAgent(buildinfo.UserAgent("cotilla-seeder")),
+		)
 		if err != nil {
 			log.Printf("[Seeder] signaling connection error: %v (retrying...)", err)
 		} else {

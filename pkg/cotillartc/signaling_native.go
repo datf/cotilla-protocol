@@ -8,11 +8,30 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"strings"
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/datf/cotilla-protocol/internal/buildinfo"
 	cot "github.com/datf/cotilla-protocol/pkg/cotilla"
 )
+
+type dialSignalingConfig struct {
+	userAgent string
+}
+
+// DialSignalingOption customizes outbound signaling WebSocket handshakes.
+type DialSignalingOption func(*dialSignalingConfig)
+
+// WithUserAgent sets the HTTP User-Agent header sent on the /ws signaling request.
+func WithUserAgent(ua string) DialSignalingOption {
+	return func(c *dialSignalingConfig) {
+		if trimmed := strings.TrimSpace(ua); trimmed != "" {
+			c.userAgent = trimmed
+		}
+	}
+}
 
 type wsSignalingHandshakeMsg struct {
 	Type      string `json:"type"`
@@ -27,8 +46,18 @@ type wsSignalingHandshakeMsg struct {
 // DialSignalingWS executes an authenticated 1:1 WebRTC DataChannel handshake with the signaling
 // server over /ws, closes the WebSocket immediately once the handshake completes, and registers
 // the signaling server as a gateway peer on node.
-func DialSignalingWS(ctx context.Context, wsURL string, id *cot.Identity, tr *PionTransport, node *cot.Node) (string, error) {
-	conn, _, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{})
+func DialSignalingWS(ctx context.Context, wsURL string, id *cot.Identity, tr *PionTransport, node *cot.Node, opts ...DialSignalingOption) (string, error) {
+	cfg := dialSignalingConfig{userAgent: buildinfo.UserAgent("cotilla-go")}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&cfg)
+		}
+	}
+	dialOpts := &websocket.DialOptions{}
+	if cfg.userAgent != "" {
+		dialOpts.HTTPHeader = http.Header{"User-Agent": []string{cfg.userAgent}}
+	}
+	conn, _, err := websocket.Dial(ctx, wsURL, dialOpts)
 	if err != nil {
 		return "", fmt.Errorf("cotillartc: websocket dial %s: %w", wsURL, err)
 	}

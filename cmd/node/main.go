@@ -245,7 +245,14 @@ func (d *NodeDaemon) bootstrapLoop(ctx context.Context) {
 			}
 		}
 
-		serverAddr, err := rtc.DialSignalingWS(ctx, d.signaling, d.id, d.transport, d.node)
+		serverAddr, err := rtc.DialSignalingWS(
+			ctx,
+			d.signaling,
+			d.id,
+			d.transport,
+			d.node,
+			rtc.WithUserAgent(buildinfo.UserAgent("cotilla-node")),
+		)
 		if err != nil {
 			log.Printf("[%s] signaling connection error (will retry): %v", d.id.Address()[:8], err)
 		} else {
