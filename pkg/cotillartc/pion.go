@@ -30,7 +30,37 @@ type PionTransport struct {
 	overlayPlatform
 }
 
-const defaultPendingOfferTTL = 3 * time.Second
+const (
+	defaultPendingOfferTTL  = 15 * time.Second
+	defaultICEGatherTimeout = 5 * time.Second
+)
+
+// TransportOptions configures ICE servers, single-port UDP multiplexing, and public IP hints.
+type TransportOptions struct {
+	ICEServers []ICEServer
+	UDPPort    int
+	NAT1To1IPs []string
+}
+
+func toWebRTCICEServers(servers []ICEServer) []webrtc.ICEServer {
+	cleaned := CloneICEServers(servers)
+	if len(cleaned) == 0 {
+		return nil
+	}
+	out := make([]webrtc.ICEServer, 0, len(cleaned))
+	for _, s := range cleaned {
+		entry := webrtc.ICEServer{URLs: s.URLs}
+		if s.Username != "" {
+			entry.Username = s.Username
+		}
+		if s.Credential != "" {
+			entry.Credential = s.Credential
+			entry.CredentialType = webrtc.ICECredentialTypePassword
+		}
+		out = append(out, entry)
+	}
+	return out
+}
 
 type peerConn struct {
 	pc        *webrtc.PeerConnection
@@ -42,11 +72,17 @@ type peerConn struct {
 
 // New creates a DataChannel-only WebRTC overlay transport for the local address `self`.
 func New(self string, stunURLs []string, onData func(from string, data []byte)) *PionTransport {
+	t, _ := NewWithOptions(self, TransportOptions{
+		ICEServers: STUNURLsToICEServers(stunURLs),
+	}, onData)
+	return t
+}
+
+// NewWithOptions creates a DataChannel-only WebRTC overlay transport with full ICE/TURN and UDP mux options.
+func NewWithOptions(self string, opts TransportOptions, onData func(from string, data []byte)) (*PionTransport, error) {
 	cfg := webrtc.Configuration{
 		BundlePolicy: webrtc.BundlePolicyMaxBundle,
-	}
-	if len(stunURLs) > 0 {
-		cfg.ICEServers = []webrtc.ICEServer{{URLs: stunURLs}}
+		ICEServers:   toWebRTCICEServers(opts.ICEServers),
 	}
 
 	t := &PionTransport{
@@ -55,8 +91,17 @@ func New(self string, stunURLs []string, onData func(from string, data []byte)) 
 		conns:  map[string]*peerConn{},
 		onData: onData,
 	}
-	t.initPlatform()
-	return t
+	if err := t.initPlatformWithOptions(opts); err != nil {
+		return nil, err
+	}
+	return t, nil
+}
+
+// SetICEServers updates the STUN/TURN servers used for subsequent PeerConnections.
+func (t *PionTransport) SetICEServers(servers []ICEServer) {
+	t.mu.Lock()
+	t.config.ICEServers = toWebRTCICEServers(servers)
+	t.mu.Unlock()
 }
 
 // OnOpen registers a callback fired when a peer's data channel opens.
@@ -165,6 +210,7 @@ func (t *PionTransport) newPC(addr string, replaceExisting bool) (*peerConn, err
 		t.mu.Unlock()
 		return nil, fmt.Errorf("cotillartc: peer %s already has active or pending connection", addr)
 	}
+	pcCfg := t.config
 	t.mu.Unlock()
 
 	if replaceExisting {
@@ -172,7 +218,7 @@ func (t *PionTransport) newPC(addr string, replaceExisting bool) (*peerConn, err
 		t.closePeerInternal(addr, false)
 	}
 
-	pc, err := t.createPeerConnection(t.config)
+	pc, err := t.createPeerConnection(pcCfg)
 	if err != nil {
 		return nil, err
 	}
@@ -314,7 +360,7 @@ func (t *PionTransport) CreateOffer(peerAddr string) (string, error) {
 	}
 	select {
 	case <-gather:
-	case <-time.After(2 * time.Second):
+	case <-time.After(defaultICEGatherTimeout):
 	}
 	t.mu.Lock()
 	stillCurrent := !t.closed && t.conns[peerAddr] == c
@@ -371,7 +417,7 @@ func (t *PionTransport) AcceptOffer(peerAddr, offerSDP string) (string, error) {
 	}
 	select {
 	case <-gather:
-	case <-time.After(2 * time.Second):
+	case <-time.After(defaultICEGatherTimeout):
 	}
 	t.mu.Lock()
 	stillCurrent := !t.closed && t.conns[peerAddr] == c
@@ -473,4 +519,5 @@ func (t *PionTransport) Close() {
 			_ = c.pc.Close()
 		}
 	}
+	t.closePlatform()
 }

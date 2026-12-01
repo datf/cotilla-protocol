@@ -63,6 +63,9 @@ func TestPerf_NodeDaemon_PeerExhaustionReconnectAndLeaks(t *testing.T) {
 		if json.Unmarshal(rawReg, &reg) != nil || reg.Peer == "" {
 			return
 		}
+		if hubTr.HasActiveOrPending(reg.Peer) {
+			hubTr.ClosePeer(reg.Peer)
+		}
 		sdp, err := hubTr.CreateOffer(reg.Peer)
 		if err != nil {
 			return

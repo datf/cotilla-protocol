@@ -20,6 +20,11 @@ func TestParseConfigFileAndPrecedence(t *testing.T) {
 addr = 127.0.0.1:49265, [::1]:49265
 web = "/var/cotilla/index.html" # trailing comment
 stun = stun:example.com:3478
+turn = turn:turn.example.com:3478, turns:turn.example.com:5349
+turn-username = cotilla-user
+turn-credential = cotilla-pass
+ice-udp-port = 49265
+nat-1to1-ip = 203.0.113.10
 min-anchors = 75
 intro_anchors = 8
 pprof = 127.0.0.1:6060
@@ -50,6 +55,16 @@ pprof = 127.0.0.1:6060
 	}
 	if cfg.STUN != "stun:example.com:3478" {
 		t.Fatalf("unexpected stun: %q", cfg.STUN)
+	}
+	if cfg.TURN != "turn:turn.example.com:3478, turns:turn.example.com:5349" || cfg.TURNUsername != "cotilla-user" || cfg.TURNCredential != "cotilla-pass" {
+		t.Fatalf("unexpected turn config: url=%q user=%q cred=%q", cfg.TURN, cfg.TURNUsername, cfg.TURNCredential)
+	}
+	if cfg.ICEUDPPort != 49265 || cfg.NAT1To1IP != "203.0.113.10" {
+		t.Fatalf("unexpected ICE mux/NAT config: port=%d nat=%q", cfg.ICEUDPPort, cfg.NAT1To1IP)
+	}
+	trOpts := cfg.transportOptions()
+	if len(trOpts.ICEServers) != 2 || trOpts.UDPPort != 49265 || len(trOpts.NAT1To1IPs) != 1 {
+		t.Fatalf("unexpected transportOptions: %+v", trOpts)
 	}
 	if cfg.MinAnchors != 75 || cfg.IntroAnchors != 8 {
 		t.Fatalf("unexpected anchor counts: min=%d intro=%d", cfg.MinAnchors, cfg.IntroAnchors)

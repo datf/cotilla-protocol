@@ -35,21 +35,35 @@ type NodeDaemon struct {
 }
 
 func newNodeDaemon(id *cot.Identity, signalingURL string, stuns []string, roomID string, roomKey cot.RoomKey, hooks cot.Hooks) *NodeDaemon {
+	d, err := newNodeDaemonWithOptions(id, signalingURL, rtc.TransportOptions{
+		ICEServers: rtc.STUNURLsToICEServers(stuns),
+	}, roomID, roomKey, hooks)
+	if err != nil {
+		log.Fatalf("failed to initialize node transport: %v", err)
+	}
+	return d
+}
+
+func newNodeDaemonWithOptions(id *cot.Identity, signalingURL string, trOpts rtc.TransportOptions, roomID string, roomKey cot.RoomKey, hooks cot.Hooks) (*NodeDaemon, error) {
 	cfg := cot.DefaultConfig()
 
 	var node *cot.Node
 	solicitCh := make(chan struct{}, 1)
-	tr := rtc.New(id.Address(), stuns, func(from string, data []byte) {
+	tr, err := rtc.NewWithOptions(id.Address(), trOpts, func(from string, data []byte) {
 		if node != nil {
 			node.HandleWire(from, data)
 		}
 	})
-	media := rtc.NewCallMediaTransport(id.Address(), stuns, func(scopeID, target, kind, payload string) error {
+	if err != nil {
+		return nil, err
+	}
+	media := rtc.NewCallMediaTransport(id.Address(), nil, func(scopeID, target, kind, payload string) error {
 		if node == nil {
 			return nil
 		}
 		return node.SendCallSignal(scopeID, target, kind, payload)
 	})
+	media.SetICEServers(trOpts.ICEServers)
 	tr.OnOpen(func(addr string) {
 		if node != nil {
 			node.AddPeer(addr)
@@ -102,14 +116,23 @@ func newNodeDaemon(id *cot.Identity, signalingURL string, stuns []string, roomID
 	hooks = media.AttachNode(nil, hooks)
 	node = cot.NewNode(id, roomID, roomKey, cfg, tr, hooks)
 	d.node = node
-	return d
+	return d, nil
 }
 
 func main() {
 	showVersion := flag.Bool("version", false, "print build version and exit")
 	signalingURL := flag.String("signaling", "ws://localhost:8080/ws", "signaling WebSocket URL")
 	port := flag.String("port", "8081", "HTTP health/status listen port")
-	stunServer := flag.String("stun", "stun:stun.l.google.com:19302", "STUN server URL")
+	defaultSTUN := rtc.DefaultSTUNCSV
+	if envSTUN, ok := os.LookupEnv("COTILLA_STUN"); ok {
+		defaultSTUN = envSTUN
+	}
+	stunServer := flag.String("stun", defaultSTUN, "comma-separated STUN server URLs (empty disables STUN)")
+	turnServer := flag.String("turn", os.Getenv("COTILLA_TURN"), "optional comma-separated TURN server URLs")
+	turnUser := flag.String("turn-username", os.Getenv("COTILLA_TURN_USERNAME"), "optional TURN username")
+	turnCred := flag.String("turn-credential", os.Getenv("COTILLA_TURN_CREDENTIAL"), "optional TURN credential")
+	iceUDPPort := flag.Int("ice-udp-port", 0, "optional single UDP port for WebRTC ICE multiplexing (0 = ephemeral)")
+	nat1to1IP := flag.String("nat-1to1-ip", os.Getenv("COTILLA_NAT_1TO1_IP"), "optional comma-separated public IP(s) for ICE host candidates")
 	seed := flag.String("seed", "", "identity seed (optional hex)")
 	pprofAddr := flag.String("pprof", "", "optional pprof HTTP listen address (e.g. 127.0.0.1:6062)")
 	flag.Parse()
@@ -147,13 +170,17 @@ func main() {
 		log.Fatalf("failed to initialize identity: %v", err)
 	}
 
-	stuns := []string{}
-	if *stunServer != "" {
-		stuns = []string{*stunServer}
+	trOpts := rtc.TransportOptions{
+		ICEServers: rtc.ParseICEServers(*stunServer, *turnServer, *turnUser, *turnCred),
+		UDPPort:    *iceUDPPort,
+		NAT1To1IPs: rtc.ParseCSV(*nat1to1IP),
 	}
 
 	dummyKey, _ := cot.GenerateRoomKey()
-	daemon := newNodeDaemon(id, *signalingURL, stuns, "network-mesh", dummyKey, cot.Hooks{})
+	daemon, err := newNodeDaemonWithOptions(id, *signalingURL, trOpts, "network-mesh", dummyKey, cot.Hooks{})
+	if err != nil {
+		log.Fatalf("failed to initialize node daemon: %v", err)
+	}
 	node := daemon.node
 	tr := daemon.transport
 

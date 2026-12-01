@@ -57,8 +57,10 @@ func TestPionTransport_StaleOfferExpiryAllowsRetryAndGlareRecovery(t *testing.T)
 		t.Fatalf("initial CreateOffer failed: %v", err)
 	}
 
-	// Wait past pending offer expiration window (3s)
-	time.Sleep(3200 * time.Millisecond)
+	// Expire the pending offer past defaultPendingOfferTTL without sleeping 15s.
+	trHigh.mu.Lock()
+	trHigh.conns["peer-a"].createdAt = time.Now().Add(-defaultPendingOfferTTL - time.Second)
+	trHigh.mu.Unlock()
 
 	// 1. After pending expiry, trHigh (even though impolite peer-z > peer-a) must accept a fresh remote offer cleanly.
 	lowOffer, err := trLow.CreateOffer("peer-z")
@@ -79,7 +81,9 @@ func TestPionTransport_StaleOfferExpiryAllowsRetryAndGlareRecovery(t *testing.T)
 	if _, err := trRetry.CreateOffer("peer-b"); err != nil {
 		t.Fatalf("trRetry first CreateOffer failed: %v", err)
 	}
-	time.Sleep(3200 * time.Millisecond)
+	trRetry.mu.Lock()
+	trRetry.conns["peer-b"].createdAt = time.Now().Add(-defaultPendingOfferTTL - time.Second)
+	trRetry.mu.Unlock()
 	if _, err := trRetry.CreateOffer("peer-b"); err != nil {
 		t.Fatalf("expected stale HaveLocalOffer to expire so CreateOffer retry succeeds, got: %v", err)
 	}

@@ -19,7 +19,7 @@ var (
 	node        *cot.Node
 	pion        *rtc.PionTransport
 	protocolCfg = cot.DefaultConfig()
-	stunConfig  []string
+	iceConfig   = rtc.STUNURLsToICEServers(rtc.DefaultSTUNURLs)
 
 	jsOnMessage            js.Value
 	jsOnAttachmentOffer    js.Value
@@ -54,16 +54,17 @@ var (
 
 // protocolJSON mirrors configurable protocol knobs accepted by cotilla.init(configJSON).
 type protocolJSON struct {
-	MaxPeers               int      `json:"maxPeers"`
-	MinPrivateGroupPeers   int      `json:"minPrivateGroupPeers"`
-	MinPublicGroupPeers    int      `json:"minPublicGroupPeers"`
-	InitialBroadcastTTL    int      `json:"initialBroadcastTTL"`
-	InitialBroadcastFanout int      `json:"initialBroadcastFanout"`
-	PrivateGroupTTL        int      `json:"privateGroupTTL"`
-	PublicGroupTTL         int      `json:"publicGroupTTL"`
-	ShuffleIntervalMs      int64    `json:"shuffleIntervalMs"`
-	BroadcastHopTimeoutMs  int64    `json:"broadcastHopTimeoutMs"`
-	STUNServers            []string `json:"stunServers"`
+	MaxPeers               int             `json:"maxPeers"`
+	MinPrivateGroupPeers   int             `json:"minPrivateGroupPeers"`
+	MinPublicGroupPeers    int             `json:"minPublicGroupPeers"`
+	InitialBroadcastTTL    int             `json:"initialBroadcastTTL"`
+	InitialBroadcastFanout int             `json:"initialBroadcastFanout"`
+	PrivateGroupTTL        int             `json:"privateGroupTTL"`
+	PublicGroupTTL         int             `json:"publicGroupTTL"`
+	ShuffleIntervalMs      int64           `json:"shuffleIntervalMs"`
+	BroadcastHopTimeoutMs  int64           `json:"broadcastHopTimeoutMs"`
+	STUNServers            []string        `json:"stunServers"`
+	ICEServers             []rtc.ICEServer `json:"iceServers"`
 }
 
 // initConfigJSON is the declarative JSON object accepted by cotilla.init(configJSON).
@@ -76,7 +77,7 @@ func applyProtocolConfig(p *protocolJSON) {
 	cfg := cot.DefaultConfig()
 	if p == nil {
 		protocolCfg = cfg
-		stunConfig = nil
+		iceConfig = rtc.STUNURLsToICEServers(rtc.DefaultSTUNURLs)
 		return
 	}
 	if p.MaxPeers > 0 {
@@ -107,7 +108,14 @@ func applyProtocolConfig(p *protocolJSON) {
 		cfg.BroadcastHopTimeout = time.Duration(p.BroadcastHopTimeoutMs) * time.Millisecond
 	}
 	protocolCfg = cfg
-	stunConfig = append([]string(nil), p.STUNServers...)
+	switch {
+	case p.ICEServers != nil:
+		iceConfig = rtc.CloneICEServers(p.ICEServers)
+	case p.STUNServers != nil:
+		iceConfig = rtc.STUNURLsToICEServers(p.STUNServers)
+	default:
+		iceConfig = rtc.STUNURLsToICEServers(rtc.DefaultSTUNURLs)
+	}
 }
 
 func newPromise(fn func() (any, error)) any {
@@ -218,14 +226,16 @@ func cleanupSession() {
 }
 
 func ensureTransport(stunURLs []string) {
-	if len(stunURLs) == 0 {
-		stunURLs = stunConfig
+	servers := iceConfig
+	if len(stunURLs) > 0 {
+		servers = rtc.STUNURLsToICEServers(stunURLs)
 	}
-	pion = rtc.New(self.Address(), stunURLs, func(from string, data []byte) {
+	pion = rtc.New(self.Address(), nil, func(from string, data []byte) {
 		if node != nil {
 			node.HandleWire(from, data)
 		}
 	})
+	pion.SetICEServers(servers)
 	pion.OnOpen(func(addr string) {
 		if node != nil {
 			node.AddPeer(addr)
@@ -407,4 +417,58 @@ func buildNodeHooks() cot.Hooks {
 			}
 		},
 	}
+}
+
+type rawICEServerJSON struct {
+	URLs       json.RawMessage `json:"urls"`
+	Username   string          `json:"username,omitempty"`
+	Credential string          `json:"credential,omitempty"`
+}
+
+func parseICEServersJSON(raw string) ([]rtc.ICEServer, error) {
+	var items []rawICEServerJSON
+	if err := json.Unmarshal([]byte(raw), &items); err != nil {
+		return nil, err
+	}
+	out := make([]rtc.ICEServer, 0, len(items))
+	for _, it := range items {
+		var urls []string
+		if err := json.Unmarshal(it.URLs, &urls); err != nil {
+			var single string
+			if err2 := json.Unmarshal(it.URLs, &single); err2 != nil {
+				return nil, err
+			}
+			urls = []string{single}
+		}
+		out = append(out, rtc.ICEServer{
+			URLs:       urls,
+			Username:   it.Username,
+			Credential: it.Credential,
+		})
+	}
+	return rtc.CloneICEServers(out), nil
+}
+
+func jsSetICEServers(this js.Value, args []js.Value) any {
+	if len(args) < 1 {
+		return errResult(errors.New("expected iceServers JSON"))
+	}
+	raw := ""
+	switch args[0].Type() {
+	case js.TypeString:
+		raw = args[0].String()
+	case js.TypeObject:
+		raw = js.Global().Get("JSON").Call("stringify", args[0]).String()
+	default:
+		return errResult(errors.New("iceServers must be JSON string or array"))
+	}
+	servers, err := parseICEServersJSON(raw)
+	if err != nil {
+		return errResult(err)
+	}
+	iceConfig = servers
+	if pion != nil {
+		pion.SetICEServers(servers)
+	}
+	return result(map[string]any{"ok": true, "count": len(servers)})
 }

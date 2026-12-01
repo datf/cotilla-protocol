@@ -69,6 +69,13 @@ func NewCallMediaTransport(self string, stunURLs []string, signalSender func(sco
 	return t
 }
 
+// SetICEServers updates the STUN/TURN servers used for subsequent call PeerConnections.
+func (t *CallMediaTransport) SetICEServers(servers []ICEServer) {
+	t.mu.Lock()
+	t.config.ICEServers = toWebRTCICEServers(servers)
+	t.mu.Unlock()
+}
+
 // OnMediaFrame registers the handler invoked after an inbound RTP media frame passes SFrame AEAD decryption.
 func (t *CallMediaTransport) OnMediaFrame(cb func(scopeID, fromPeer, mediaKind string, kid uint64, plaintext []byte)) {
 	t.mu.Lock()

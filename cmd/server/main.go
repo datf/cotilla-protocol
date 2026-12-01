@@ -46,13 +46,14 @@ const (
 )
 
 type wsSignalingMessage struct {
-	Type      string `json:"type"`                // "register" | "offer" | "answer" | "ok" | "error"
-	Peer      string `json:"peer"`                // sender Ed25519 public address
-	Target    string `json:"target,omitempty"`    // target Ed25519 address (for "offer" / "answer")
-	SDP       string `json:"sdp,omitempty"`       // bundled WebRTC SDP offer/answer description
-	Timestamp int64  `json:"timestamp,omitempty"` // unix ms for replay protection
-	Signature string `json:"signature,omitempty"` // Ed25519 hex signature over CanonicalSignalingMsg
-	Error     string `json:"error,omitempty"`     // error description
+	Type       string                 `json:"type"`                  // "register" | "offer" | "answer" | "ok" | "error"
+	Peer       string                 `json:"peer"`                  // sender Ed25519 public address
+	Target     string                 `json:"target,omitempty"`      // target Ed25519 address (for "offer" / "answer")
+	SDP        string                 `json:"sdp,omitempty"`         // bundled WebRTC SDP offer/answer description
+	Timestamp  int64                  `json:"timestamp,omitempty"`   // unix ms for replay protection
+	Signature  string                 `json:"signature,omitempty"`   // Ed25519 hex signature over CanonicalSignalingMsg
+	Error      string                 `json:"error,omitempty"`       // error description
+	ICEServers []cotillartc.ICEServer `json:"ice_servers,omitempty"` // optional STUN/TURN hints advertised on "offer"
 }
 
 func writeWS(ctx context.Context, conn *websocket.Conn, msg wsSignalingMessage) error {
@@ -74,6 +75,7 @@ type signalingHub struct {
 	selfAddr       string
 	node           *cot.Node
 	transport      *cotillartc.PionTransport
+	iceServers     []cotillartc.ICEServer
 	anchorPool     map[string]bool // Active anchor peers connected over WebRTC DataChannel
 	targetPool     int             // Minimum target anchor pool size (default: 50 in production)
 	introFanout    int             // Max anchors introduced per newcomer (default: 5)
@@ -94,6 +96,16 @@ func newSignalingHubWithTarget(targetPool int) *signalingHub {
 }
 
 func newSignalingHubWithConfig(targetPool, introFanout int, stunURLs []string) *signalingHub {
+	hub, err := newSignalingHubWithOptions(targetPool, introFanout, cotillartc.TransportOptions{
+		ICEServers: cotillartc.STUNURLsToICEServers(stunURLs),
+	})
+	if err != nil {
+		log.Fatalf("failed to initialize signaling hub: %v", err)
+	}
+	return hub
+}
+
+func newSignalingHubWithOptions(targetPool, introFanout int, trOpts cotillartc.TransportOptions) (*signalingHub, error) {
 	if targetPool <= 0 {
 		targetPool = defaultMinAnchors
 	}
@@ -102,13 +114,14 @@ func newSignalingHubWithConfig(targetPool, introFanout int, stunURLs []string) *
 	}
 	id, err := cot.NewIdentity()
 	if err != nil {
-		log.Fatalf("failed to generate signaling server identity: %v", err)
+		return nil, fmt.Errorf("generate signaling server identity: %w", err)
 	}
 	selfAddr := id.Address()
 
 	hub := &signalingHub{
 		id:             id,
 		selfAddr:       selfAddr,
+		iceServers:     cotillartc.CloneICEServers(trOpts.ICEServers),
 		anchorPool:     make(map[string]bool),
 		targetPool:     targetPool,
 		introFanout:    introFanout,
@@ -117,11 +130,14 @@ func newSignalingHubWithConfig(targetPool, introFanout int, stunURLs []string) *
 		replayWindow:   cot.DefaultConfig().ReplayWindow,
 	}
 
-	tr := cotillartc.New(selfAddr, stunURLs, func(from string, data []byte) {
+	tr, err := cotillartc.NewWithOptions(selfAddr, trOpts, func(from string, data []byte) {
 		if hub.node != nil {
 			hub.node.HandleWire(from, data)
 		}
 	})
+	if err != nil {
+		return nil, err
+	}
 	cfg := cot.DefaultConfig()
 	cfg.MaxPeers = targetPool
 	cfg.GossipFanout = introFanout
@@ -135,7 +151,7 @@ func newSignalingHubWithConfig(targetPool, introFanout int, stunURLs []string) *
 	})
 	hub.transport = tr
 
-	return hub
+	return hub, nil
 }
 
 func (h *signalingHub) verifyMessage(msg *wsSignalingMessage) error {
@@ -389,12 +405,13 @@ func (h *signalingHub) handleWS(w http.ResponseWriter, r *http.Request) {
 	canonical := cot.CanonicalSignalingMsg("offer", h.selfAddr, clientAddr, offerSDP, now)
 	sig := hex.EncodeToString(h.id.Sign(canonical))
 	offerMsg := wsSignalingMessage{
-		Type:      "offer",
-		Peer:      h.selfAddr,
-		Target:    clientAddr,
-		SDP:       offerSDP,
-		Timestamp: now,
-		Signature: sig,
+		Type:       "offer",
+		Peer:       h.selfAddr,
+		Target:     clientAddr,
+		SDP:        offerSDP,
+		Timestamp:  now,
+		Signature:  sig,
+		ICEServers: h.iceServers,
 	}
 	if err := writeWS(ctx, conn, offerMsg); err != nil {
 		return
@@ -518,11 +535,17 @@ func newWebHandler(webPath string) http.Handler {
 }
 
 func runServer(ctx context.Context, addr string, webDir string, minAnchors, introAnchors int, stunURLs []string) error {
+	return runServerWithOptions(ctx, addr, webDir, minAnchors, introAnchors, cotillartc.TransportOptions{
+		ICEServers: cotillartc.STUNURLsToICEServers(stunURLs),
+	})
+}
+
+func runServerWithOptions(ctx context.Context, addr string, webDir string, minAnchors, introAnchors int, trOpts cotillartc.TransportOptions) error {
 	listeners, err := openListeners(addr)
 	if err != nil {
 		return err
 	}
-	return runServerWithListenersAndSTUN(ctx, listeners, webDir, minAnchors, introAnchors, stunURLs)
+	return runServerWithListenersAndOptions(ctx, listeners, webDir, minAnchors, introAnchors, trOpts)
 }
 
 func runServerWithListener(ctx context.Context, ln net.Listener, webDir string, minAnchors, introAnchors int) error {
@@ -534,7 +557,19 @@ func runServerWithListenerAndSTUN(ctx context.Context, ln net.Listener, webDir s
 }
 
 func runServerWithListenersAndSTUN(ctx context.Context, listeners []net.Listener, webPath string, minAnchors, introAnchors int, stunURLs []string) error {
-	hub := newSignalingHubWithConfig(minAnchors, introAnchors, stunURLs)
+	return runServerWithListenersAndOptions(ctx, listeners, webPath, minAnchors, introAnchors, cotillartc.TransportOptions{
+		ICEServers: cotillartc.STUNURLsToICEServers(stunURLs),
+	})
+}
+
+func runServerWithListenersAndOptions(ctx context.Context, listeners []net.Listener, webPath string, minAnchors, introAnchors int, trOpts cotillartc.TransportOptions) error {
+	hub, err := newSignalingHubWithOptions(minAnchors, introAnchors, trOpts)
+	if err != nil {
+		for _, ln := range listeners {
+			_ = ln.Close()
+		}
+		return err
+	}
 	hub.startSupervisor(ctx, defaultAnchorQueryPeriod)
 
 	mux := http.NewServeMux()
@@ -601,7 +636,12 @@ func main() {
 	if envSTUN, ok := os.LookupEnv("COTILLA_STUN"); ok {
 		defaultSTUN = envSTUN
 	}
-	stunServer := flag.String("stun", defaultSTUN, "optional STUN server hint")
+	stunServer := flag.String("stun", defaultSTUN, "optional comma-separated STUN server URLs")
+	turnServer := flag.String("turn", os.Getenv("COTILLA_TURN"), "optional comma-separated TURN server URLs")
+	turnUser := flag.String("turn-username", os.Getenv("COTILLA_TURN_USERNAME"), "optional TURN username")
+	turnCred := flag.String("turn-credential", os.Getenv("COTILLA_TURN_CREDENTIAL"), "optional TURN credential/password")
+	iceUDPPort := flag.Int("ice-udp-port", 0, "optional single UDP port for WebRTC ICE multiplexing (0 = ephemeral)")
+	nat1to1IP := flag.String("nat-1to1-ip", os.Getenv("COTILLA_NAT_1TO1_IP"), "optional comma-separated public IP(s) advertised in ICE candidates")
 	minAnchors := flag.Int("min-anchors", envIntOrDefault("COTILLA_MIN_ANCHORS", defaultMinAnchors), "minimum number of root/anchor nodes retained by server")
 	introAnchors := flag.Int("intro-anchors", envIntOrDefault("COTILLA_INTRO_ANCHORS", defaultIntroFanout), "maximum number of anchors introduced per newcomer")
 	pprofAddr := flag.String("pprof", "", "optional pprof HTTP listen address (e.g. 127.0.0.1:6060)")
@@ -618,12 +658,17 @@ func main() {
 	})
 
 	cfg, err := resolveServerConfig(*configPath, explicitlySet, serverConfig{
-		Addr:         *addr,
-		Web:          *webPath,
-		STUN:         *stunServer,
-		MinAnchors:   *minAnchors,
-		IntroAnchors: *introAnchors,
-		Pprof:        *pprofAddr,
+		Addr:           *addr,
+		Web:            *webPath,
+		STUN:           *stunServer,
+		TURN:           *turnServer,
+		TURNUsername:   *turnUser,
+		TURNCredential: *turnCred,
+		ICEUDPPort:     *iceUDPPort,
+		NAT1To1IP:      *nat1to1IP,
+		MinAnchors:     *minAnchors,
+		IntroAnchors:   *introAnchors,
+		Pprof:          *pprofAddr,
 	})
 	if err != nil {
 		log.Fatalf("config error: %v", err)
@@ -636,7 +681,7 @@ func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 
-	if err := runServer(ctx, cfg.Addr, cfg.Web, cfg.MinAnchors, cfg.IntroAnchors, parseSTUNList(cfg.STUN)); err != nil {
+	if err := runServerWithOptions(ctx, cfg.Addr, cfg.Web, cfg.MinAnchors, cfg.IntroAnchors, cfg.transportOptions()); err != nil {
 		log.Fatalf("server error: %v", err)
 	}
 }

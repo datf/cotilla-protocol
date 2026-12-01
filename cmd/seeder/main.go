@@ -62,14 +62,24 @@ func main() {
 		ttlFlag     = flag.Duration("ttl", 24*time.Hour, "Manifest validity duration")
 
 		// Daemon flags
-		signalingFlag = flag.String("url", "ws://127.0.0.1:8080/ws", "WebSocket signaling server URL")
-		manifestFlag  = flag.String("manifest", "", "Path to signed AppManifest JSON (optional if -key-file is provided)")
-		distRoomFlag  = flag.String("dist-room", cotilla.DefaultAppDistRoomID, "Overlay distribution room ID")
-		distKeyFlag   = flag.String("dist-key", "", "256-bit base64 room key for distribution channel (default: derived)")
-		seedFlag      = flag.String("seed", "", "Deterministic hex seed for seeder node identity")
-		healthFlag    = flag.String("health", "", "Optional HTTP health check address (e.g. :8081)")
-		pprofFlag     = flag.String("pprof", "", "Optional pprof HTTP listen address (e.g. 127.0.0.1:6061)")
+		signalingFlag  = flag.String("url", "ws://127.0.0.1:8080/ws", "WebSocket signaling server URL")
+		manifestFlag   = flag.String("manifest", "", "Path to signed AppManifest JSON (optional if -key-file is provided)")
+		distRoomFlag   = flag.String("dist-room", cotilla.DefaultAppDistRoomID, "Overlay distribution room ID")
+		distKeyFlag    = flag.String("dist-key", "", "256-bit base64 room key for distribution channel (default: derived)")
+		seedFlag       = flag.String("seed", "", "Deterministic hex seed for seeder node identity")
+		healthFlag     = flag.String("health", "", "Optional HTTP health check address (e.g. :8081)")
+		pprofFlag      = flag.String("pprof", "", "Optional pprof HTTP listen address (e.g. 127.0.0.1:6061)")
+		turnFlag       = flag.String("turn", os.Getenv("COTILLA_TURN"), "Optional comma-separated TURN server URLs")
+		turnUserFlag   = flag.String("turn-username", os.Getenv("COTILLA_TURN_USERNAME"), "Optional TURN username")
+		turnCredFlag   = flag.String("turn-credential", os.Getenv("COTILLA_TURN_CREDENTIAL"), "Optional TURN credential")
+		iceUDPPortFlag = flag.Int("ice-udp-port", 0, "Optional single UDP port for WebRTC ICE multiplexing (0 = ephemeral)")
+		nat1to1IPFlag  = flag.String("nat-1to1-ip", os.Getenv("COTILLA_NAT_1TO1_IP"), "Optional comma-separated public IP(s) for ICE host candidates")
 	)
+	defaultSTUN := cotillartc.DefaultSTUNCSV
+	if envSTUN, ok := os.LookupEnv("COTILLA_STUN"); ok {
+		defaultSTUN = envSTUN
+	}
+	stunFlag := flag.String("stun", defaultSTUN, "Optional comma-separated STUN server URLs (empty disables STUN)")
 	flag.Parse()
 
 	if *printVersion {
@@ -167,6 +177,11 @@ func main() {
 		KeyPath:      *keyFile,
 		DistRoomID:   *distRoomFlag,
 		DistRoomKey:  distRoomKey,
+		TransportOpts: cotillartc.TransportOptions{
+			ICEServers: cotillartc.ParseICEServers(*stunFlag, *turnFlag, *turnUserFlag, *turnCredFlag),
+			UDPPort:    *iceUDPPortFlag,
+			NAT1To1IPs: cotillartc.ParseCSV(*nat1to1IPFlag),
+		},
 	})
 	if err != nil {
 		log.Fatalf("NewSeederDaemon failed: %v", err)
@@ -233,13 +248,14 @@ func main() {
 }
 
 type SeederOptions struct {
-	SignalingURL string
-	Seed         string
-	BundlePath   string
-	ManifestPath string
-	KeyPath      string
-	DistRoomID   string
-	DistRoomKey  cotilla.RoomKey
+	SignalingURL  string
+	Seed          string
+	BundlePath    string
+	ManifestPath  string
+	KeyPath       string
+	DistRoomID    string
+	DistRoomKey   cotilla.RoomKey
+	TransportOpts cotillartc.TransportOptions
 }
 
 func NewSeederDaemon(opts SeederOptions) (*SeederDaemon, error) {
@@ -285,11 +301,15 @@ func NewSeederDaemon(opts SeederOptions) (*SeederDaemon, error) {
 		return nil, fmt.Errorf("initial bundle load: %w", err)
 	}
 
-	d.transport = cotillartc.New(seederID.Address(), nil, func(from string, data []byte) {
+	tr, err := cotillartc.NewWithOptions(seederID.Address(), opts.TransportOpts, func(from string, data []byte) {
 		if d.node != nil {
 			d.node.HandleWire(from, data)
 		}
 	})
+	if err != nil {
+		return nil, fmt.Errorf("init WebRTC transport: %w", err)
+	}
+	d.transport = tr
 
 	cfg := cotilla.DefaultConfig()
 	d.node = cotilla.NewNode(seederID, d.distRoomID, d.distRoomKey, cfg, d.transport, cotilla.Hooks{

@@ -13,6 +13,8 @@ services:
   seeder:
     image: cotilla-seeder:testbench
     container_name: cotilla-seeder
+    environment:
+      - COTILLA_STUN=
     command:
       - "-url"
       - "ws://signaling:8080/ws"

@@ -18,7 +18,8 @@ import (
 )
 
 type dialSignalingConfig struct {
-	userAgent string
+	userAgent        string
+	inheritServerICE bool
 }
 
 // DialSignalingOption customizes outbound signaling WebSocket handshakes.
@@ -33,21 +34,33 @@ func WithUserAgent(ua string) DialSignalingOption {
 	}
 }
 
+// WithInheritServerICE controls whether ICE servers advertised in the server's /ws
+// offer are applied to the transport before accepting the offer (defaults to true).
+func WithInheritServerICE(inherit bool) DialSignalingOption {
+	return func(c *dialSignalingConfig) {
+		c.inheritServerICE = inherit
+	}
+}
+
 type wsSignalingHandshakeMsg struct {
-	Type      string `json:"type"`
-	Peer      string `json:"peer"`
-	Target    string `json:"target,omitempty"`
-	SDP       string `json:"sdp,omitempty"`
-	Timestamp int64  `json:"timestamp,omitempty"`
-	Signature string `json:"signature,omitempty"`
-	Error     string `json:"error,omitempty"`
+	Type       string      `json:"type"`
+	Peer       string      `json:"peer"`
+	Target     string      `json:"target,omitempty"`
+	SDP        string      `json:"sdp,omitempty"`
+	Timestamp  int64       `json:"timestamp,omitempty"`
+	Signature  string      `json:"signature,omitempty"`
+	Error      string      `json:"error,omitempty"`
+	ICEServers []ICEServer `json:"ice_servers,omitempty"`
 }
 
 // DialSignalingWS executes an authenticated 1:1 WebRTC DataChannel handshake with the signaling
 // server over /ws, closes the WebSocket immediately once the handshake completes, and registers
 // the signaling server as a gateway peer on node.
 func DialSignalingWS(ctx context.Context, wsURL string, id *cot.Identity, tr *PionTransport, node *cot.Node, opts ...DialSignalingOption) (string, error) {
-	cfg := dialSignalingConfig{userAgent: buildinfo.UserAgent("cotilla-go")}
+	cfg := dialSignalingConfig{
+		userAgent:        buildinfo.UserAgent("cotilla-go"),
+		inheritServerICE: true,
+	}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(&cfg)
@@ -110,6 +123,9 @@ func DialSignalingWS(ctx context.Context, wsURL string, id *cot.Identity, tr *Pi
 	// recognizes it as a gateway peer immediately.
 	if node != nil {
 		node.AddGatewayPeer(serverAddr)
+	}
+	if cfg.inheritServerICE && len(offerMsg.ICEServers) > 0 {
+		tr.SetICEServers(offerMsg.ICEServers)
 	}
 
 	// 3. Accept server offer on Pion transport -> generate answer

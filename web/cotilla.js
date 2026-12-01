@@ -56,8 +56,20 @@
     return JSON.parse(jsonStr);
   }
 
+  const DEFAULT_ICE_SERVERS = [
+    { urls: ["stun:stun.l.google.com:19302", "stun:stun.cloudflare.com:3478"] },
+  ];
+
   class CotillaClient {
     constructor(config = {}) {
+      const bootICE = rootScope.__COTILLA_BOOTSTRAP__ && Array.isArray(rootScope.__COTILLA_BOOTSTRAP__.iceServers)
+        ? rootScope.__COTILLA_BOOTSTRAP__.iceServers
+        : null;
+      const hasCustomICE = Array.isArray(config.iceServers) && config.iceServers.length > 0;
+      const resolvedICE = Array.isArray(config.iceServers)
+        ? config.iceServers
+        : (bootICE && bootICE.length > 0 ? bootICE : DEFAULT_ICE_SERVERS);
+
       this.config = {
         signalingUrl: config.signalingUrl || "",
         wasmUrl: config.wasmUrl || "cotilla.wasm",
@@ -69,11 +81,12 @@
         RTCPeerConnection: config.RTCPeerConnection || null,
         RTCRtpScriptTransform: config.RTCRtpScriptTransform || null,
         Worker: config.Worker || null,
-        iceServers: Array.isArray(config.iceServers) ? config.iceServers : [],
+        iceServers: resolvedICE,
         fetch: config.fetch || null,
         WebAssembly: config.WebAssembly || null,
         crypto: config.crypto || null,
       };
+      this._hasCustomIceServers = hasCustomICE;
 
       this.wasm = null;
       this._wasmLoadingPromise = null;
@@ -407,7 +420,12 @@
       this.isEvicted = false;
 
       const seed = this._getOrCreateIdentitySeed();
-      this.me = parseCotillaJSON(wasm.init(seed));
+      this.me = parseCotillaJSON(wasm.init({
+        seed,
+        protocol: {
+          iceServers: this.config.iceServers,
+        },
+      }));
 
       parseCotillaJSON(wasm.joinRoom(roomID, roomKey, !!isCreator));
       if (invite && wasm.setChannelInvite) {
@@ -770,7 +788,7 @@
               if (this.overlayPeers.size === 0 && !this.ws && this.roomID && !this.isEvicted) {
                 this.connectSignaling();
               }
-            }, 5000);
+            }, 8000);
           }
           return;
         }
@@ -808,6 +826,12 @@
           }
           if (wasm.addGatewayPeer) {
             wasm.addGatewayPeer(msg.peer);
+          }
+          if (!this._hasCustomIceServers && Array.isArray(msg.ice_servers) && msg.ice_servers.length > 0) {
+            this.config.iceServers = msg.ice_servers;
+            if (wasm.setICEServers) {
+              wasm.setICEServers(JSON.stringify(msg.ice_servers));
+            }
           }
           const rawAnswerSDP = await wasm.acceptOffer(msg.peer, msg.sdp);
           const answerMsg = parseCotillaJSON(wasm.signSignaling("answer", msg.peer, rawAnswerSDP));

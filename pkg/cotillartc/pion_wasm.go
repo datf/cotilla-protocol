@@ -10,13 +10,16 @@ import (
 	"time"
 )
 
-const defaultPendingOfferTTL = 3 * time.Second
+const (
+	defaultPendingOfferTTL  = 15 * time.Second
+	defaultICEGatherTimeout = 5 * time.Second
+)
 
 // PionTransport is a DataChannel-only WebRTC transport running directly in the browser via syscall/js.
 // It avoids linking pion/webrtc and its native network dependencies into the WebAssembly build.
 type PionTransport struct {
-	self     string
-	stunURLs []string
+	self       string
+	iceServers []ICEServer
 
 	mu     sync.Mutex
 	closed bool
@@ -49,6 +52,7 @@ func (c *peerConn) close() {
 	}
 	if !c.pc.IsUndefined() && !c.pc.IsNull() {
 		c.pc.Set("onconnectionstatechange", js.Null())
+		c.pc.Set("oniceconnectionstatechange", js.Null())
 		c.pc.Set("onicecandidate", js.Null())
 		c.pc.Set("onicegatheringstatechange", js.Null())
 		c.pc.Set("ondatachannel", js.Null())
@@ -120,11 +124,18 @@ func awaitPromise(promise js.Value) (js.Value, error) {
 // New creates a DataChannel-only WebRTC overlay transport for the local address self.
 func New(self string, stunURLs []string, onData func(from string, data []byte)) *PionTransport {
 	return &PionTransport{
-		self:     self,
-		stunURLs: stunURLs,
-		conns:    make(map[string]*peerConn),
-		onData:   onData,
+		self:       self,
+		iceServers: STUNURLsToICEServers(stunURLs),
+		conns:      make(map[string]*peerConn),
+		onData:     onData,
 	}
+}
+
+// SetICEServers updates the STUN/TURN servers used for subsequent browser RTCPeerConnections.
+func (t *PionTransport) SetICEServers(servers []ICEServer) {
+	t.mu.Lock()
+	t.iceServers = CloneICEServers(servers)
+	t.mu.Unlock()
 }
 
 // OnOpen registers a callback fired when a peer's data channel opens.
@@ -201,6 +212,7 @@ func (t *PionTransport) newPC(addr string) (*peerConn, error) {
 		t.mu.Unlock()
 		return nil, fmt.Errorf("cotillartc: transport closed")
 	}
+	servers := CloneICEServers(t.iceServers)
 	t.mu.Unlock()
 
 	// Cleanly teardown any prior connection to this peer without firing onClose
@@ -213,15 +225,23 @@ func (t *PionTransport) newPC(addr string) (*peerConn, error) {
 
 	cfg := js.Global().Get("Object").New()
 	cfg.Set("bundlePolicy", "max-bundle")
-	if len(t.stunURLs) > 0 {
+	if len(servers) > 0 {
 		iceServers := js.Global().Get("Array").New()
-		server := js.Global().Get("Object").New()
-		urls := js.Global().Get("Array").New()
-		for _, u := range t.stunURLs {
-			urls.Call("push", u)
+		for _, s := range servers {
+			server := js.Global().Get("Object").New()
+			urls := js.Global().Get("Array").New()
+			for _, u := range s.URLs {
+				urls.Call("push", u)
+			}
+			server.Set("urls", urls)
+			if s.Username != "" {
+				server.Set("username", s.Username)
+			}
+			if s.Credential != "" {
+				server.Set("credential", s.Credential)
+			}
+			iceServers.Call("push", server)
 		}
-		server.Set("urls", urls)
-		iceServers.Call("push", server)
 		cfg.Set("iceServers", iceServers)
 	}
 
@@ -256,8 +276,40 @@ func (t *PionTransport) newPC(addr string) (*peerConn, error) {
 		return js.Undefined()
 	})
 
-	c.funcs = append(c.funcs, stateChangeFn)
+	iceStateChangeFn := js.FuncOf(func(this js.Value, args []js.Value) any {
+		iceState := pc.Get("iceConnectionState").String()
+		if iceState == "failed" || iceState == "disconnected" {
+			console := js.Global().Get("console")
+			if !console.IsUndefined() && !console.IsNull() {
+				shortAddr := addr
+				if len(shortAddr) > 8 {
+					shortAddr = shortAddr[:8]
+				}
+				console.Call("debug", "[cotillartc] ICE state "+iceState+" for peer "+shortAddr)
+			}
+		}
+		if iceState == "failed" {
+			t.mu.Lock()
+			if t.conns[addr] == c {
+				wasOpen := c.open
+				c.state = "failed"
+				c.open = false
+				delete(t.conns, addr)
+				onClose := t.onClose
+				t.mu.Unlock()
+				if wasOpen && onClose != nil {
+					go onClose(addr)
+				}
+				return js.Undefined()
+			}
+			t.mu.Unlock()
+		}
+		return js.Undefined()
+	})
+
+	c.funcs = append(c.funcs, stateChangeFn, iceStateChangeFn)
 	pc.Set("onconnectionstatechange", stateChangeFn)
+	pc.Set("oniceconnectionstatechange", iceStateChangeFn)
 
 	t.mu.Lock()
 	if t.closed {
@@ -432,7 +484,7 @@ func (t *PionTransport) CreateOffer(peerAddr string) (string, error) {
 
 	select {
 	case <-gatherCh:
-	case <-time.After(2 * time.Second):
+	case <-time.After(defaultICEGatherTimeout):
 	}
 
 	t.mu.Lock()
@@ -545,7 +597,7 @@ func (t *PionTransport) AcceptOffer(peerAddr, offerSDP string) (string, error) {
 
 	select {
 	case <-gatherCh:
-	case <-time.After(2 * time.Second):
+	case <-time.After(defaultICEGatherTimeout):
 	}
 
 	t.mu.Lock()

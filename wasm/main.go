@@ -97,6 +97,7 @@ func register() {
 		"requestAppManifest": js.FuncOf(jsRequestAppManifest),
 		"verifyAppBundle":    js.FuncOf(jsVerifyAppBundle),
 		"registerAppBundle":  js.FuncOf(jsRegisterAppBundle),
+		"setICEServers":      js.FuncOf(jsSetICEServers),
 
 		// Event Callbacks
 		"setOnMessage":            js.FuncOf(func(this js.Value, args []js.Value) any { jsOnMessage = args[0]; return nil }),
