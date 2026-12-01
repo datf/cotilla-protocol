@@ -812,3 +812,114 @@ func TestMultiPeerSwarmFileSharingAndLateJoin(t *testing.T) {
 		t.Fatalf("timed out waiting for nodeD to download file 1")
 	}
 }
+
+func TestAttachmentDownload_OfferSourceNotHijackedAndSwarmLockOn(t *testing.T) {
+	roomID := "offer-source-lockon-room"
+	roomKey, err := GenerateRoomKey()
+	if err != nil {
+		t.Fatalf("GenerateRoomKey: %v", err)
+	}
+
+	makeNode := func(onOffer func(*AttachmentMeta), onDone func(*AttachmentMeta, []byte)) (*Node, *memoryTransport) {
+		id, _ := NewIdentity()
+		tr := newMemoryTransport(id.Address())
+		n := NewNode(id, roomID, roomKey, DefaultConfig(), tr, Hooks{
+			OnAttachmentOffer: onOffer,
+			OnAttachment:      onDone,
+		})
+		tr.onData = n.HandleWire
+		t.Cleanup(func() { n.StopMeshSupervisor() })
+		return n, tr
+	}
+
+	offerB := make(chan *AttachmentMeta, 4)
+	offerC := make(chan *AttachmentMeta, 4)
+	doneB := make(chan []byte, 1)
+	nodeA, trA := makeNode(nil, nil)
+	nodeB, trB := makeNode(func(m *AttachmentMeta) { offerB <- m }, func(_ *AttachmentMeta, d []byte) { doneB <- d })
+	nodeC, trC := makeNode(func(m *AttachmentMeta) { offerC <- m }, nil)
+
+	// Connect A <-> B and A <-> C (B and C not yet connected).
+	trA.Connect(trB)
+	trA.Connect(trC)
+	nodeA.AddPeer(nodeB.Address())
+	nodeB.AddPeer(nodeA.Address())
+	nodeA.AddPeer(nodeC.Address())
+	nodeC.AddPeer(nodeA.Address())
+
+	// Share a multi-chunk file (> 16 chunks so pipelining spans multiple windows).
+	payload := make([]byte, 20*DefaultChunkSize)
+	for i := range payload {
+		payload[i] = byte((i*17 + 3) & 0xff)
+	}
+	meta, err := nodeA.ShareAttachment("multi.bin", "application/octet-stream", payload)
+	if err != nil {
+		t.Fatalf("ShareAttachment: %v", err)
+	}
+
+	for _, ch := range []chan *AttachmentMeta{offerB, offerC} {
+		select {
+		case got := <-ch:
+			if got.FileID != meta.FileID {
+				t.Fatalf("unexpected FileID %s", got.FileID)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatal("timed out waiting for attachment offer")
+		}
+	}
+
+	// 1. Non-seeding peer C (0 chunks) connects to B and syncs knownOffers -> must NOT hijack B's offerSources from A.
+	trB.Connect(trC)
+	nodeB.AddPeer(nodeC.Address())
+	nodeC.AddPeer(nodeB.Address())
+	nodeC.syncOffersToPeer(nodeB.Address())
+	time.Sleep(80 * time.Millisecond)
+
+	nodeB.mu.RLock()
+	srcAfterSync := nodeB.offerSources[meta.FileID]
+	nodeB.mu.RUnlock()
+	if srcAfterSync != nodeA.Address() {
+		t.Fatalf("offerSources hijacked by non-seeding peer: got %s, want uploader %s", srcAfterSync, nodeA.Address())
+	}
+
+	// 2. Force B's offerSources to point at non-seeding peer C, start download, and verify
+	// RetryMissingChunks + handleChunkRes locks offerSources back onto responding seeder A.
+	nodeB.mu.Lock()
+	nodeB.offerSources[meta.FileID] = nodeC.Address()
+	nodeB.mu.Unlock()
+
+	if err := nodeB.DownloadAttachment(meta.FileID); err != nil {
+		t.Fatalf("DownloadAttachment: %v", err)
+	}
+	// Backdate initial chunk request timestamps so RetryMissingChunks triggers immediately.
+	nodeB.mu.Lock()
+	if asm := nodeB.assemblers[meta.FileID]; asm != nil {
+		asm.mu.Lock()
+		stale := time.Now().Add(-5 * time.Second)
+		for i := range asm.requestTimes {
+			if asm.requested[i] {
+				asm.requestTimes[i] = stale
+			}
+		}
+		asm.mu.Unlock()
+	}
+	nodeB.mu.Unlock()
+
+	nodeB.RetryMissingChunks(meta.FileID)
+
+	select {
+	case got := <-doneB:
+		if len(got) != len(payload) {
+			t.Fatalf("downloaded %d bytes, want %d", len(got), len(payload))
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for nodeB download after swarm lock-on")
+	}
+
+	nodeB.mu.RLock()
+	lockedSrc := nodeB.offerSources[meta.FileID]
+	nodeB.mu.RUnlock()
+	if lockedSrc != nodeA.Address() {
+		t.Fatalf("expected handleChunkRes to lock offerSources onto seeder %s, got %s", nodeA.Address(), lockedSrc)
+	}
+}

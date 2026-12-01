@@ -184,22 +184,36 @@ func (n *Node) fetchNextChunks(fileID string) {
 
 // RetryMissingChunks broadcasts requests for any stale/missing chunks across the group mesh (swarm failover).
 func (n *Node) RetryMissingChunks(fileID string) {
-	n.mu.RLock()
+	n.mu.Lock()
 	ch := n.findChannelByFileLocked(fileID)
 	if ch == nil || ch.assemblers[fileID] == nil {
-		n.mu.RUnlock()
+		n.mu.Unlock()
 		return
 	}
 	asm := ch.assemblers[fileID]
-	asm.RetryStaleRequests(3 * time.Second)
+	if asm.RetryStaleRequests(3*time.Second) > 0 {
+		ch.offerSources[fileID] = ""
+	}
 	missing := asm.NextMissingChunks(chunkPipelineWindow)
 	roomID := ch.RoomID
-	n.mu.RUnlock()
+	n.mu.Unlock()
 
 	for _, idx := range missing {
 		req := ChunkRequest{RoomID: roomID, FileID: fileID, ChunkIndex: idx}
 		_ = n.sendGroupPacket(ch, BroadcastAddr, PortChunkReq, req)
 	}
+}
+
+func (n *Node) connectedPeerSet() map[string]bool {
+	if n.Transport == nil {
+		return nil
+	}
+	peers := n.Transport.Peers()
+	out := make(map[string]bool, len(peers))
+	for _, p := range peers {
+		out[p] = true
+	}
+	return out
 }
 
 func (n *Node) resolveChunkTarget(source string) string {
@@ -245,6 +259,7 @@ func (n *Node) handleAttachMeta(from string, meta *AttachmentMeta) {
 	if !n.validateAttachMeta(meta) {
 		return
 	}
+	connected := n.connectedPeerSet()
 	n.mu.Lock()
 	ch := n.channelLocked(meta.RoomID)
 	if ch == nil || ch.evictedPeers[from] > 0 || ch.evictedPeers[meta.AuthorPubKey] > 0 {
@@ -269,7 +284,14 @@ func (n *Node) handleAttachMeta(from string, meta *AttachmentMeta) {
 	}
 	_, existed := ch.knownOffers[meta.FileID]
 	ch.knownOffers[meta.FileID] = meta
-	ch.offerSources[meta.FileID] = from
+	prevSrc := ch.offerSources[meta.FileID]
+	if prevSrc == "" || from == meta.AuthorPubKey || !connected[prevSrc] {
+		if meta.AuthorPubKey != "" && connected[meta.AuthorPubKey] {
+			ch.offerSources[meta.FileID] = meta.AuthorPubKey
+		} else {
+			ch.offerSources[meta.FileID] = from
+		}
+	}
 	isAppDist := ch.IsAppDist
 	n.mu.Unlock()
 
@@ -333,6 +355,9 @@ func (n *Node) handleChunkRes(from string, res *ChunkResponse) {
 	if _, err := asm.AddChunk(res.ChunkIndex, res.Data); err != nil {
 		n.mu.Unlock()
 		return
+	}
+	if from != "" {
+		ch.offerSources[res.FileID] = from
 	}
 	received, total := asm.Progress()
 	complete := asm.IsComplete()

@@ -580,6 +580,7 @@ func (n *Node) StartMeshSupervisor(ctx context.Context, interval time.Duration) 
 		for {
 			select {
 			case <-ctx.Done():
+				n.broadcaster.CancelAll()
 				return
 			case <-n.supervisorStop:
 				return

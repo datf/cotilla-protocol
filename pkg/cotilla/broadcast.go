@@ -114,6 +114,17 @@ func (b *ExpandingBroadcaster) MarkSatisfied(tag string) {
 	}
 }
 
+// CancelAll cancels all currently active expanding-ring broadcasts without permanently stopping the scheduler.
+func (b *ExpandingBroadcaster) CancelAll() {
+	b.mu.Lock()
+	jobs := b.jobs
+	b.jobs = make(map[string]*broadcastJob)
+	b.mu.Unlock()
+	for _, j := range jobs {
+		j.stop()
+	}
+}
+
 // Stop cancels all active expanding-ring broadcasts and waits boundedly for them to exit.
 func (b *ExpandingBroadcaster) Stop() {
 	b.mu.Lock()

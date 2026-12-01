@@ -158,6 +158,7 @@ func TestPerf_MLSPrivateGroup_ThousandsOfMessages(t *testing.T) {
 		if m == lateJoinAt {
 			// Drain in-flight messages before admitting late joiner so PFS boundary is exact.
 			waitSentDrained(initPeers, false)
+			epochBeforeLate := nodes[0].CurrentEpoch()
 			lateID, _ := NewIdentity()
 			lateTr = newMemoryTransport(lateID.Address())
 			lateNode = NewNode(lateID, roomID, roomKey, cfg, lateTr, Hooks{
@@ -177,7 +178,7 @@ func TestPerf_MLSPrivateGroup_ThousandsOfMessages(t *testing.T) {
 				nodes[j].AddPeer(lateNode.Address())
 			}
 			lateNode.BroadcastPeerInfo()
-			waitAllEpoch(append(append([]*Node(nil), nodes...), lateNode), nodes[0].CurrentEpoch()+1, 5*time.Second)
+			waitAllEpoch(append(append([]*Node(nil), nodes...), lateNode), epochBeforeLate+1, 5*time.Second)
 			if got := lateRx.Load(); got != 0 {
 				t.Fatalf("PFS violation: late joiner received %d pre-join messages", got)
 			}
@@ -559,13 +560,33 @@ func TestPerf_HyParView_NoIslandsAndSignalingReconnect(t *testing.T) {
 			reconnectCount.Load(), len(nonGWPeers(nodes[5])))
 	}
 
-	// Stop background shuffle/discovery ticks now that the mesh has healed, then prove
-	// end-to-end reachability: node 5 sends an encrypted message that crosses into the opposite cluster.
+	// Stop background shuffle/discovery ticks now that the mesh has healed, let in-flight
+	// discovery traffic drain so transport inboxes aren't saturated, then prove end-to-end
+	// encrypted reachability from reconnected node 5 into the opposite cluster.
 	supCancel()
-	if _, err := nodes[5].SendMessage("post-churn-cross-cluster-probe"); err != nil {
-		t.Fatalf("node 5 SendMessage: %v", err)
+	drainDeadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(drainDeadline) {
+		maxQ := 0
+		for i, tr := range transports {
+			if !killed[i] && len(tr.inbox) > maxQ {
+				maxQ = len(tr.inbox)
+			}
+		}
+		if maxQ <= 64 {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
 	}
 	probeDeadline := time.Now().Add(6 * time.Second)
+	for attempt := 0; attempt < 8 && time.Now().Before(probeDeadline) && probeReceived.Load() == 0; attempt++ {
+		if _, err := nodes[5].SendMessage(fmt.Sprintf("post-churn-cross-cluster-probe-%d", attempt)); err != nil {
+			t.Fatalf("node 5 SendMessage: %v", err)
+		}
+		waitUntil := time.Now().Add(250 * time.Millisecond)
+		for time.Now().Before(waitUntil) && time.Now().Before(probeDeadline) && probeReceived.Load() == 0 {
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
 	for time.Now().Before(probeDeadline) && probeReceived.Load() == 0 {
 		time.Sleep(20 * time.Millisecond)
 	}
