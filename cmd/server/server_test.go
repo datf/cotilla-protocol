@@ -17,11 +17,12 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/datf/cotilla-protocol/internal/signaling"
 	cot "github.com/datf/cotilla-protocol/pkg/cotilla"
 	"github.com/datf/cotilla-protocol/pkg/cotillartc"
 )
 
-func signWSMessage(id *cot.Identity, msg wsSignalingMessage) wsSignalingMessage {
+func signWSMessage(id *cot.Identity, msg signaling.WSMessage) signaling.WSMessage {
 	if msg.Timestamp == 0 {
 		msg.Timestamp = time.Now().UnixMilli()
 	}
@@ -33,36 +34,32 @@ func signWSMessage(id *cot.Identity, msg wsSignalingMessage) wsSignalingMessage 
 }
 
 func TestSignalingServer_DefaultMin50AnchorsAndConfigurable(t *testing.T) {
-	hub := newSignalingHub()
-	defer hub.closeAll()
-	if hub.targetPool != 50 {
-		t.Fatalf("expected default production targetPool=50 anchors, got %d", hub.targetPool)
+	hub := signaling.NewHub()
+	defer hub.Close()
+	if hub.TargetPool() != 50 {
+		t.Fatalf("expected default production targetPool=50 anchors, got %d", hub.TargetPool())
 	}
 
-	ts := httptest.NewServer(http.HandlerFunc(hub.handleHealth))
+	ts := httptest.NewServer(http.HandlerFunc(hub.HandleHealth))
 	defer ts.Close()
 
 	for i := 0; i < 50; i++ {
 		addr := fmt.Sprintf("prod-anchor-%02d", i)
-		hub.handlePeerOpen(addr)
+		hub.HandlePeerOpen(addr)
 	}
 
-	hub.mu.Lock()
-	if len(hub.anchorPool) != 50 {
-		t.Fatalf("expected 50 anchors in pool, got %d", len(hub.anchorPool))
+	if len(hub.Anchors()) != 50 {
+		t.Fatalf("expected 50 anchors in pool, got %d", len(hub.Anchors()))
 	}
-	hub.mu.Unlock()
 
 	// 51st newcomer is introduced to <= 5 anchors and not retained in anchor pool
-	hub.handlePeerOpen("prod-leaf-51")
-	hub.mu.Lock()
-	if len(hub.anchorPool) != 50 {
-		t.Fatalf("anchor pool should remain 50, got %d", len(hub.anchorPool))
+	hub.HandlePeerOpen("prod-leaf-51")
+	if len(hub.Anchors()) != 50 {
+		t.Fatalf("anchor pool should remain 50, got %d", len(hub.Anchors()))
 	}
-	if hub.anchorPool["prod-leaf-51"] {
+	if hub.HasAnchor("prod-leaf-51") {
 		t.Fatalf("51st newcomer should not be in anchor pool")
 	}
-	hub.mu.Unlock()
 
 	res, err := http.Get(ts.URL)
 	if err != nil {
@@ -78,24 +75,22 @@ func TestSignalingServer_DefaultMin50AnchorsAndConfigurable(t *testing.T) {
 	}
 
 	// Custom configurable anchor pool size
-	custom := newSignalingHubWithTarget(7)
-	defer custom.closeAll()
+	custom := signaling.NewHubWithTarget(7)
+	defer custom.Close()
 	for i := 0; i < 7; i++ {
 		addr := fmt.Sprintf("custom-anchor-%02d", i)
-		custom.handlePeerOpen(addr)
+		custom.HandlePeerOpen(addr)
 	}
-	custom.mu.Lock()
-	if len(custom.anchorPool) != 7 {
-		t.Fatalf("expected 7 anchors, got %d", len(custom.anchorPool))
+	if len(custom.Anchors()) != 7 {
+		t.Fatalf("expected 7 anchors, got %d", len(custom.Anchors()))
 	}
-	custom.mu.Unlock()
 }
 
 func TestSignalingServer_HealthEndpointAndAnchorPool(t *testing.T) {
-	hub := newSignalingHubWithTarget(3)
-	defer hub.closeAll()
+	hub := signaling.NewHubWithTarget(3)
+	defer hub.Close()
 
-	ts := httptest.NewServer(http.HandlerFunc(hub.handleHealth))
+	ts := httptest.NewServer(http.HandlerFunc(hub.HandleHealth))
 	defer ts.Close()
 
 	// 1. Initial State: 0 anchors -> fallback mode active
@@ -120,7 +115,7 @@ func TestSignalingServer_HealthEndpointAndAnchorPool(t *testing.T) {
 	// 2. First 3 peers connect: all retained in anchorPool (targetPool = 3)
 	peers := []string{"peer-addr-1", "peer-addr-2", "peer-addr-3"}
 	for _, p := range peers {
-		hub.handlePeerOpen(p)
+		hub.HandlePeerOpen(p)
 	}
 
 	res2, err := http.Get(ts.URL)
@@ -142,28 +137,21 @@ func TestSignalingServer_HealthEndpointAndAnchorPool(t *testing.T) {
 	}
 
 	// 3. 4th peer arrives: anchorPool is full -> not retained in anchorPool
-	hub.handlePeerOpen("peer-addr-4")
-	hub.mu.Lock()
-	if hub.anchorPool["peer-addr-4"] {
+	hub.HandlePeerOpen("peer-addr-4")
+	if hub.HasAnchor("peer-addr-4") {
 		t.Fatalf("peer-addr-4 should not be in anchor pool")
 	}
-	hub.mu.Unlock()
 
 	// 4. Anchor 1 disconnects -> pool drops to 2
-	hub.handlePeerClose("peer-addr-1")
-	hub.mu.Lock()
-	poolLen := len(hub.anchorPool)
-	hub.mu.Unlock()
-	if poolLen != 2 {
+	hub.HandlePeerClose("peer-addr-1")
+	if poolLen := len(hub.Anchors()); poolLen != 2 {
 		t.Fatalf("expected anchor pool size 2 after disconnect, got %d", poolLen)
 	}
 
 	// 5. Next arriving peer fills the vacant anchor slot
-	hub.handlePeerOpen("peer-addr-5")
-	hub.mu.Lock()
-	peer5InPool := hub.anchorPool["peer-addr-5"]
-	finalLen := len(hub.anchorPool)
-	hub.mu.Unlock()
+	hub.HandlePeerOpen("peer-addr-5")
+	peer5InPool := hub.HasAnchor("peer-addr-5")
+	finalLen := len(hub.Anchors())
 
 	if !peer5InPool || finalLen != 3 {
 		t.Fatalf("expected peer-addr-5 to fill the vacant anchor slot, pool size %d", finalLen)
@@ -175,11 +163,11 @@ func TestSignalingServer_HealthEndpointAndAnchorPool(t *testing.T) {
 // 2. Over the opened DataChannel, server sends FrameRootIntro.
 // 3. Client queries for peers using FramePeerQuery, server replies with FramePeerOffer.
 func TestSignaling_WSHandshake_1to1WebRTC(t *testing.T) {
-	hub := newSignalingHubWithTarget(3)
-	defer hub.closeAll()
+	hub := signaling.NewHubWithTarget(3)
+	defer hub.Close()
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("/ws", hub.handleWS)
+	mux.HandleFunc("/ws", hub.HandleWS)
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
 
@@ -220,20 +208,18 @@ func TestSignaling_WSHandshake_1to1WebRTC(t *testing.T) {
 	defer clientTr.Close()
 
 	// Seed some anchors in the server hub and its overlay view
-	hub.mu.Lock()
-	hub.anchorPool["anchor-alpha"] = true
-	hub.anchorPool["anchor-beta"] = true
-	hub.mu.Unlock()
-	hub.node.AddPeer("anchor-alpha")
-	hub.node.AddPeer("anchor-beta")
+	hub.SeedAnchor("anchor-alpha")
+	hub.SeedAnchor("anchor-beta")
+	hub.Node().AddPeer("anchor-alpha")
+	hub.Node().AddPeer("anchor-beta")
 
 	// Execute 1:1 handshake using DialSignalingWS
 	serverAddr, err := cotillartc.DialSignalingWS(ctx, wsURL, clientID, clientTr, nil)
 	if err != nil {
 		t.Fatalf("DialSignalingWS failed: %v", err)
 	}
-	if serverAddr != hub.selfAddr {
-		t.Fatalf("expected server address %s, got %s", hub.selfAddr, serverAddr)
+	if serverAddr != hub.SelfAddr() {
+		t.Fatalf("expected server address %s, got %s", hub.SelfAddr(), serverAddr)
 	}
 
 	// Wait for DataChannel to open and FrameRootIntro to arrive
@@ -290,11 +276,11 @@ func TestSignaling_WSHandshake_1to1WebRTC(t *testing.T) {
 // TestSignaling_DropGossipAndChat verifies zero-knowledge wire isolation:
 // the server drops chat envelopes, MLS commits, and non-signaling frames over DataChannels.
 func TestSignaling_DropGossipAndChat(t *testing.T) {
-	hub := newSignalingHubWithTarget(3)
-	defer hub.closeAll()
+	hub := signaling.NewHubWithTarget(3)
+	defer hub.Close()
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("/ws", hub.handleWS)
+	mux.HandleFunc("/ws", hub.HandleWS)
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
 
@@ -336,7 +322,7 @@ func TestSignaling_DropGossipAndChat(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read /ws reply: %v", err)
 	}
-	var resp wsSignalingMessage
+	var resp signaling.WSMessage
 	_ = json.Unmarshal(respBytes, &resp)
 	if resp.Type != "error" {
 		t.Fatalf("expected error on /ws for non-register message, got %s", string(respBytes))
@@ -347,11 +333,11 @@ func TestSignaling_DropGossipAndChat(t *testing.T) {
 // with a newer signed "register" cleanly replaces its prior gateway DataChannel
 // across a 3+ peer topology, while replaying stale registers is rejected.
 func TestSignaling_RapidSameIdentityReconnect(t *testing.T) {
-	hub := newSignalingHubWithTarget(5)
-	defer hub.closeAll()
+	hub := signaling.NewHubWithTarget(5)
+	defer hub.Close()
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("/ws", hub.handleWS)
+	mux.HandleFunc("/ws", hub.HandleWS)
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
 
@@ -414,11 +400,9 @@ func TestSignaling_RapidSameIdentityReconnect(t *testing.T) {
 	}
 	defer c.Close(websocket.StatusNormalClosure, "")
 
-	hub.mu.Lock()
-	lastTS := hub.lastRegisterTS[idA.Address()]
-	hub.mu.Unlock()
+	lastTS := hub.LastRegisterTS(idA.Address())
 
-	staleReg := signWSMessage(idA, wsSignalingMessage{
+	staleReg := signWSMessage(idA, signaling.WSMessage{
 		Type:      "register",
 		Timestamp: lastTS, // Same timestamp or older
 	})
@@ -429,7 +413,7 @@ func TestSignaling_RapidSameIdentityReconnect(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read replay error: %v", err)
 	}
-	var resp wsSignalingMessage
+	var resp signaling.WSMessage
 	_ = json.Unmarshal(respBytes, &resp)
 	if resp.Type != "error" || !strings.Contains(resp.Error, "replay detected") {
 		t.Fatalf("expected replay detected error, got %+v", resp)

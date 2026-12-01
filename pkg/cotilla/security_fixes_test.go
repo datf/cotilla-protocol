@@ -857,7 +857,14 @@ func TestSecurity_H10_MultiChannelSeparateMLSGroups(t *testing.T) {
 
 	bob.BroadcastPeerInfo()
 	charlie.BroadcastPeerInfo()
-	time.Sleep(180 * time.Millisecond)
+	admitDeadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(admitDeadline) {
+		if alice.ChannelCurrentEpoch("chan-alpha") >= 3 && charlie.ChannelCurrentEpoch("chan-alpha") >= 3 &&
+			alice.ChannelCurrentEpoch("chan-beta") >= 3 && charlie.ChannelCurrentEpoch("chan-beta") >= 3 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
 
 	if alice.ChannelCurrentEpoch("chan-alpha") < 3 || charlie.ChannelCurrentEpoch("chan-alpha") < 3 {
 		t.Fatalf("chan-alpha failed to admit 3 peers: A=%d C=%d", alice.ChannelCurrentEpoch("chan-alpha"), charlie.ChannelCurrentEpoch("chan-alpha"))
@@ -879,7 +886,16 @@ func TestSecurity_H10_MultiChannelSeparateMLSGroups(t *testing.T) {
 	if _, err := alice.SendChannelMessage("chan-beta", "hello-beta"); err != nil {
 		t.Fatalf("SendChannelMessage beta failed: %v", err)
 	}
-	time.Sleep(60 * time.Millisecond)
+	msgDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(msgDeadline) {
+		mu.Lock()
+		ok := len(charlieGotAlpha) >= 1 && len(charlieGotBeta) >= 1
+		mu.Unlock()
+		if ok {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
 
 	mu.Lock()
 	gotCAlpha := len(charlieGotAlpha) == 1 && strings.Contains(charlieGotAlpha[0], "hello-alpha")

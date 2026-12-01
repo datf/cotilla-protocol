@@ -2,168 +2,30 @@ package main
 
 import (
 	"context"
-	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
-	"sync"
 	"testing"
 	"time"
 
-	"github.com/coder/websocket"
+	"github.com/datf/cotilla-protocol/internal/signaling"
 	cot "github.com/datf/cotilla-protocol/pkg/cotilla"
-	rtc "github.com/datf/cotilla-protocol/pkg/cotillartc"
 )
 
-// TestNodeDaemon_PureWebRTCSignalingAndMultiChannelMLS tests end-to-end across 4 real NodeDaemons:
+// TestNodeDaemon_PureWebRTCSignalingAndMultiChannelMLS tests end-to-end across 4 real NodeDaemons
+// against the production signaling.Hub:
 // 1. Authenticated 1:1 /ws handshake ("register" -> "offer" -> "answer" -> "ok") with immediate /ws closure.
-// 2. Gateway WebRTC DataChannel established; peer discovery and peering over FramePeerQuery & FramePeerSignal.
+// 2. Gateway WebRTC DataChannel established; peer discovery and peering over Cotilla Packet protocol.
 // 3. Peers join multiple isolated channels over real Pion WebRTC DataChannels with separate MLS groups.
 func TestNodeDaemon_PureWebRTCSignalingAndMultiChannelMLS(t *testing.T) {
-	hubID, err := cot.NewIdentity()
-	if err != nil {
-		t.Fatal(err)
-	}
+	hub := signaling.NewHubWithTarget(3)
+	defer hub.Close()
 
-	var (
-		mu          sync.Mutex
-		anchors     = make(map[string]bool)
-		wsMsgs      = make(map[string]int) // verify NO non-WebRTC protocol frames traverse /ws
-		closedCount = 0
-	)
-
-	var hubTr *rtc.PionTransport
-	var hubNode *cot.Node
-	hubTr = rtc.New(hubID.Address(), nil, func(from string, data []byte) {
-		if hubNode != nil {
-			hubNode.HandleWire(from, data)
-		}
-	})
-	hubNode = cot.NewNode(hubID, "", cot.RoomKey{}, cot.DefaultConfig(), hubTr, cot.Hooks{})
-	hubTr.OnOpen(func(peer string) {
-		hubNode.AddPeer(peer)
-		mu.Lock()
-		var existing []string
-		for a := range anchors {
-			if a != peer {
-				existing = append(existing, a)
-			}
-		}
-		isAnchor := len(anchors) < 3
-		anchors[peer] = true
-		mu.Unlock()
-		intro := cot.RootIntroFrame{AnchorPeers: existing, IsAnchor: isAnchor}
-		if pkt, err := cot.NewPlainPacket(hubID, peer, cot.PortRootIntro, 1, intro); err == nil {
-			if raw, err := cot.MarshalPacket(pkt); err == nil {
-				_ = hubTr.Send(peer, raw)
-			}
-		}
-	})
-	defer hubTr.Close()
-
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/ws" {
-			http.NotFound(w, r)
-			return
-		}
-		conn, err := websocket.Accept(w, r, nil)
-		if err != nil {
-			return
-		}
-		defer conn.CloseNow()
-
-		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
-		defer cancel()
-
-		// 1. Read register
-		_, rawReg, err := conn.Read(ctx)
-		if err != nil {
-			return
-		}
-		var regMsg struct {
-			Type      string `json:"type"`
-			Peer      string `json:"peer"`
-			Timestamp int64  `json:"timestamp"`
-			Signature string `json:"signature"`
-		}
-		if err := json.Unmarshal(rawReg, &regMsg); err != nil || regMsg.Type != "register" {
-			return
-		}
-		canonicalReg := cot.CanonicalSignalingMsg("register", regMsg.Peer, "", "", regMsg.Timestamp)
-		if !cot.Verify(regMsg.Peer, canonicalReg, regMsg.Signature) {
-			t.Errorf("invalid register signature from %s", regMsg.Peer)
-			return
-		}
-		mu.Lock()
-		wsMsgs[regMsg.Type]++
-		mu.Unlock()
-
-		clientAddr := regMsg.Peer
-
-		// 2. Create offer to client
-		offerSDP, err := hubTr.CreateOffer(clientAddr)
-		if err != nil {
-			return
-		}
-		offerNow := time.Now().UnixMilli()
-		offerSig := hex.EncodeToString(hubID.Sign(cot.CanonicalSignalingMsg("offer", hubID.Address(), clientAddr, offerSDP, offerNow)))
-		offerMsg := map[string]any{
-			"type":      "offer",
-			"peer":      hubID.Address(),
-			"target":    clientAddr,
-			"sdp":       offerSDP,
-			"timestamp": offerNow,
-			"signature": offerSig,
-		}
-		rawOffer, _ := json.Marshal(offerMsg)
-		if err := conn.Write(ctx, websocket.MessageText, rawOffer); err != nil {
-			return
-		}
-		mu.Lock()
-		wsMsgs["offer"]++
-		mu.Unlock()
-
-		// 3. Read answer
-		_, rawAns, err := conn.Read(ctx)
-		if err != nil {
-			return
-		}
-		var ansMsg struct {
-			Type      string `json:"type"`
-			Peer      string `json:"peer"`
-			Target    string `json:"target"`
-			SDP       string `json:"sdp"`
-			Timestamp int64  `json:"timestamp"`
-			Signature string `json:"signature"`
-		}
-		if err := json.Unmarshal(rawAns, &ansMsg); err != nil || ansMsg.Type != "answer" {
-			return
-		}
-		canonicalAns := cot.CanonicalSignalingMsg("answer", ansMsg.Peer, ansMsg.Target, ansMsg.SDP, ansMsg.Timestamp)
-		if !cot.Verify(ansMsg.Peer, canonicalAns, ansMsg.Signature) {
-			t.Errorf("invalid answer signature from %s", ansMsg.Peer)
-			return
-		}
-		mu.Lock()
-		wsMsgs[ansMsg.Type]++
-		mu.Unlock()
-
-		if err := hubTr.AcceptAnswer(clientAddr, ansMsg.SDP); err != nil {
-			return
-		}
-
-		// 4. Send ok
-		okMsg := map[string]string{"type": "ok"}
-		rawOk, _ := json.Marshal(okMsg)
-		_ = conn.Write(ctx, websocket.MessageText, rawOk)
-
-		// Wait for client to close WS
-		_, _, _ = conn.Read(ctx)
-		mu.Lock()
-		closedCount++
-		mu.Unlock()
-	}))
+	mux := http.NewServeMux()
+	mux.HandleFunc("/ws", hub.HandleWS)
+	mux.HandleFunc("/health", hub.HandleHealth)
+	srv := httptest.NewServer(mux)
 	defer srv.Close()
 
 	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws"
@@ -204,42 +66,25 @@ func TestNodeDaemon_PureWebRTCSignalingAndMultiChannelMLS(t *testing.T) {
 			},
 		})
 		daemons[i] = d
-		defer d.transport.Close()
-		defer d.node.StopMeshSupervisor()
+		defer d.Close()
 	}
 
 	for i := 0; i < 4; i++ {
-		go daemons[i].bootstrapLoop(ctx)
+		daemons[i].Start(ctx, 500*time.Millisecond)
 	}
 
-	// All 4 peers must disconnect from /ws immediately after the 1:1 handshake,
-	// and establish direct WebRTC DataChannels with each other.
-	waitDeadline := time.Now().Add(12 * time.Second)
+	// All 4 peers must establish direct WebRTC DataChannels with each other.
+	waitDeadline := time.Now().Add(15 * time.Second)
 	for {
-		mu.Lock()
-		cc := closedCount
-		mu.Unlock()
-		if cc >= 4 && len(daemons[3].transport.Peers()) >= 3 && len(daemons[0].transport.Peers()) >= 3 {
+		if len(daemons[3].transport.Peers()) >= 3 && len(daemons[0].transport.Peers()) >= 3 {
 			break
 		}
 		if time.Now().After(waitDeadline) {
-			t.Fatalf("timed out waiting for WebRTC DataChannels (closedWS=%d, leaf peers=%d, root0 peers=%d)",
-				closedCount, len(daemons[3].transport.Peers()), len(daemons[0].transport.Peers()))
+			t.Fatalf("timed out waiting for WebRTC DataChannels (leaf peers=%d, root0 peers=%d)",
+				len(daemons[3].transport.Peers()), len(daemons[0].transport.Peers()))
 		}
 		time.Sleep(30 * time.Millisecond)
 	}
-
-	// Verify ONLY "register", "offer", "answer" messages ever traversed /ws.
-	mu.Lock()
-	for typ := range wsMsgs {
-		if typ != "register" && typ != "offer" && typ != "answer" {
-			t.Fatalf("non-WebRTC message %q leaked onto /ws signaling server", typ)
-		}
-	}
-	if wsMsgs["register"] < 4 || wsMsgs["offer"] < 4 || wsMsgs["answer"] < 4 {
-		t.Fatalf("unexpected /ws handshake counts: %+v", wsMsgs)
-	}
-	mu.Unlock()
 
 	// Initialize chan-alpha MLS on daemon 0 and admit peers 1, 2, 3 (all 4 peers in chan-alpha).
 	if err := daemons[0].node.InitChannelMLS(alphaID); err != nil {

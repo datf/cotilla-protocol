@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/datf/cotilla-protocol/internal/signaling"
 	"github.com/datf/cotilla-protocol/pkg/cotilla"
 	"github.com/datf/cotilla-protocol/pkg/cotillartc"
 )
@@ -143,11 +144,12 @@ func TestSeederDaemon_MultiPeerSwarmSeeding(t *testing.T) {
 		t.Fatalf("WriteFile manifest: %v", err)
 	}
 
-	// Setup local test signaling hub
-	sigHub := newTestSignalingHub()
+	// Setup production signaling hub
+	sigHub := signaling.NewHubWithTarget(4)
+	defer sigHub.Close()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/ws" {
-			sigHub.handleWS(w, r)
+			sigHub.HandleWS(w, r)
 			return
 		}
 		http.NotFound(w, r)
@@ -215,11 +217,17 @@ func TestSeederDaemon_MultiPeerSwarmSeeding(t *testing.T) {
 	defer peer3.Close()
 	peer3.connectSignaling(t)
 
-	// Trigger manifest query from peer3 to discover swarm seeders
+	// Trigger manifest query from peer3 to discover swarm seeders (cancels cleanly when peer3 finishes)
 	go func() {
+		ticker := time.NewTicker(500 * time.Millisecond)
+		defer ticker.Stop()
 		for i := 0; i < 5; i++ {
-			time.Sleep(500 * time.Millisecond)
-			peer3.node.RequestAppManifest(distRoomID, "cotilla-chat", "stable", 1)
+			select {
+			case <-peer3.ctx.Done():
+				return
+			case <-ticker.C:
+				peer3.node.RequestAppManifest(distRoomID, "cotilla-chat", "stable", 1)
+			}
 		}
 	}()
 
@@ -237,139 +245,6 @@ func TestSeederDaemon_MultiPeerSwarmSeeding(t *testing.T) {
 	if err := cotilla.VerifyAppBundle(manifest, peer3.bundleBytes, pubHex, "cotilla-chat", "stable", 1, time.Now().UnixMilli()); err != nil {
 		t.Fatalf("peer3 bundle verification failed: %v", err)
 	}
-}
-
-// Minimal in-test signaling hub implementation matching cmd/server behavior for testing.
-type testHub struct {
-	id         *cotilla.Identity
-	tr         *cotillartc.PionTransport
-	mu         sync.Mutex
-	anchorPool map[string]bool
-}
-
-func newTestSignalingHub() *testHub {
-	id, _ := cotilla.NewIdentity()
-	h := &testHub{
-		id:         id,
-		anchorPool: make(map[string]bool),
-	}
-	var hubNode *cotilla.Node
-	h.tr = cotillartc.New(id.Address(), nil, func(from string, data []byte) {
-		if hubNode != nil {
-			hubNode.HandleWire(from, data)
-		}
-	})
-	hubNode = cotilla.NewNode(id, "", cotilla.RoomKey{}, cotilla.DefaultConfig(), h.tr, cotilla.Hooks{})
-	h.tr.OnOpen(func(peer string) {
-		hubNode.AddPeer(peer)
-		h.mu.Lock()
-		var anchors []string
-		for a := range h.anchorPool {
-			if a != peer {
-				anchors = append(anchors, a)
-			}
-		}
-		isAnchor := len(h.anchorPool) < 3
-		h.anchorPool[peer] = true
-		h.mu.Unlock()
-		intro := cotilla.RootIntroFrame{AnchorPeers: anchors, IsAnchor: isAnchor}
-		if pkt, err := cotilla.NewPlainPacket(id, peer, cotilla.PortRootIntro, 1, intro); err == nil {
-			if raw, err := cotilla.MarshalPacket(pkt); err == nil {
-				_ = h.tr.Send(peer, raw)
-			}
-		}
-	})
-	h.tr.OnClose(func(peer string) {
-		hubNode.RemovePeer(peer)
-		h.mu.Lock()
-		delete(h.anchorPool, peer)
-		h.mu.Unlock()
-	})
-	return h
-}
-
-func (h *testHub) handleWS(w http.ResponseWriter, r *http.Request) {
-	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
-		InsecureSkipVerify: true,
-	})
-	if err != nil {
-		return
-	}
-	defer conn.Close(websocket.StatusNormalClosure, "")
-
-	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
-	defer cancel()
-
-	// 1. Read register
-	_, rawReg, err := conn.Read(ctx)
-	if err != nil {
-		return
-	}
-	var regMsg struct {
-		Type      string `json:"type"`
-		Peer      string `json:"peer"`
-		Timestamp int64  `json:"timestamp"`
-		Signature string `json:"signature"`
-	}
-	if err := json.Unmarshal(rawReg, &regMsg); err != nil || regMsg.Type != "register" {
-		return
-	}
-	canonicalReg := cotilla.CanonicalSignalingMsg("register", regMsg.Peer, "", "", regMsg.Timestamp)
-	if !cotilla.Verify(regMsg.Peer, canonicalReg, regMsg.Signature) {
-		return
-	}
-
-	clientAddr := regMsg.Peer
-
-	// 2. Create offer to client
-	offerSDP, err := h.tr.CreateOffer(clientAddr)
-	if err != nil {
-		return
-	}
-	offerNow := time.Now().UnixMilli()
-	offerSig := hex.EncodeToString(h.id.Sign(cotilla.CanonicalSignalingMsg("offer", h.id.Address(), clientAddr, offerSDP, offerNow)))
-	offerMsg := map[string]any{
-		"type":      "offer",
-		"peer":      h.id.Address(),
-		"target":    clientAddr,
-		"sdp":       offerSDP,
-		"timestamp": offerNow,
-		"signature": offerSig,
-	}
-	rawOffer, _ := json.Marshal(offerMsg)
-	if err := conn.Write(ctx, websocket.MessageText, rawOffer); err != nil {
-		return
-	}
-
-	// 3. Read answer
-	_, rawAns, err := conn.Read(ctx)
-	if err != nil {
-		return
-	}
-	var ansMsg struct {
-		Type      string `json:"type"`
-		Peer      string `json:"peer"`
-		Target    string `json:"target"`
-		SDP       string `json:"sdp"`
-		Timestamp int64  `json:"timestamp"`
-		Signature string `json:"signature"`
-	}
-	if err := json.Unmarshal(rawAns, &ansMsg); err != nil || ansMsg.Type != "answer" {
-		return
-	}
-	canonicalAns := cotilla.CanonicalSignalingMsg("answer", ansMsg.Peer, ansMsg.Target, ansMsg.SDP, ansMsg.Timestamp)
-	if !cotilla.Verify(ansMsg.Peer, canonicalAns, ansMsg.Signature) {
-		return
-	}
-
-	if err := h.tr.AcceptAnswer(clientAddr, ansMsg.SDP); err != nil {
-		return
-	}
-
-	// 4. Send ok
-	okMsg := map[string]string{"type": "ok"}
-	rawOk, _ := json.Marshal(okMsg)
-	_ = conn.Write(ctx, websocket.MessageText, rawOk)
 }
 
 // TestSeederDaemon_SvelteBundleDistribution exercises seeding the real compiled Svelte single-file
@@ -407,11 +282,12 @@ func TestSeederDaemon_SvelteBundleDistribution(t *testing.T) {
 		t.Fatalf("svelte singlefile bundle must not reference multi-file _app/immutable chunks")
 	}
 
-	// Setup local test signaling hub
-	sigHub := newTestSignalingHub()
+	// Setup production signaling hub
+	sigHub := signaling.NewHubWithTarget(4)
+	defer sigHub.Close()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/ws" {
-			sigHub.handleWS(w, r)
+			sigHub.HandleWS(w, r)
 			return
 		}
 		http.NotFound(w, r)

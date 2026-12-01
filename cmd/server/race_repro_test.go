@@ -3,17 +3,17 @@ package main
 import (
 	"sync"
 	"testing"
+
+	"github.com/datf/cotilla-protocol/internal/signaling"
 )
 
 // TestRepro_SignalingHub_CloseAllVsPeerCloseRace deterministically reproduces the
-// WaitGroup Add/Wait data race between handlePeerClose (invoked asynchronously by
-// PionTransport.OnClose) and hub.closeAll().
+// WaitGroup Add/Wait data race between HandlePeerClose (invoked asynchronously by
+// PionTransport.OnClose) and hub.Close().
 func TestRepro_SignalingHub_CloseAllVsPeerCloseRace(t *testing.T) {
 	for i := 0; i < 64; i++ {
-		hub := newSignalingHubWithTarget(3)
-		hub.mu.Lock()
-		hub.anchorPool["peer-a"] = true
-		hub.mu.Unlock()
+		hub := signaling.NewHubWithTarget(3)
+		hub.SeedAnchor("peer-a")
 
 		start := make(chan struct{})
 		var wg sync.WaitGroup
@@ -21,12 +21,12 @@ func TestRepro_SignalingHub_CloseAllVsPeerCloseRace(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			<-start
-			hub.handlePeerClose("peer-a")
+			hub.HandlePeerClose("peer-a")
 		}()
 		go func() {
 			defer wg.Done()
 			<-start
-			hub.closeAll()
+			hub.Close()
 		}()
 		close(start)
 		wg.Wait()

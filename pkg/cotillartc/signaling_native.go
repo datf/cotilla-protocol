@@ -158,6 +158,7 @@ func DialSignalingWS(ctx context.Context, wsURL string, id *cot.Identity, tr *Pi
 	openDeadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(openDeadline) {
 		if ctx.Err() != nil {
+			tr.ClosePeer(serverAddr)
 			return "", ctx.Err()
 		}
 		for _, p := range tr.Peers() {
@@ -168,5 +169,6 @@ func DialSignalingWS(ctx context.Context, wsURL string, id *cot.Identity, tr *Pi
 		time.Sleep(10 * time.Millisecond)
 	}
 
-	return serverAddr, nil
+	tr.ClosePeer(serverAddr)
+	return "", fmt.Errorf("cotillartc: timed out waiting for signaling DataChannel to %s to open", serverAddr)
 }

@@ -95,6 +95,9 @@ type Node struct {
 	gatewayPeers       map[string]bool
 	supervisorStop     chan struct{}
 	supervisorStopOnce sync.Once
+	bgMu               sync.Mutex
+	bgStopped          bool
+	bgWG               sync.WaitGroup
 	lastShuffleAt      time.Time
 
 	// Scoped Secondary WebRTC Calls & DM scopes
@@ -230,7 +233,8 @@ func (n *Node) AddPeer(addr string) {
 	}
 }
 
-// RemovePeer removes a disconnected peer and triggers HyParView repair from the passive view.
+// RemovePeer removes a disconnected peer and triggers HyParView repair from the passive view,
+// excluding addr itself so we never immediately re-dial a peer that just disconnected.
 func (n *Node) RemovePeer(addr string) {
 	wasActive := n.overlay.RemoveActive(addr, !n.isEvictedEverywhere(addr))
 	n.mu.Lock()
@@ -243,9 +247,24 @@ func (n *Node) RemovePeer(addr string) {
 			n.Hooks.OnPeerLeft(addr)
 		}
 		if !n.isStopped() && n.Transport != nil && len(n.Transport.Peers()) > 0 {
-			go n.repairMeshFromPassive()
+			n.startBG(func() { n.repairMeshFromPassive(addr) })
 		}
 	}
+}
+
+func (n *Node) startBG(fn func()) bool {
+	n.bgMu.Lock()
+	if n.bgStopped {
+		n.bgMu.Unlock()
+		return false
+	}
+	n.bgWG.Add(1)
+	n.bgMu.Unlock()
+	go func() {
+		defer n.bgWG.Done()
+		fn()
+	}()
+	return true
 }
 
 func (n *Node) isStopped() bool {
@@ -555,7 +574,7 @@ func (n *Node) StartMeshSupervisor(ctx context.Context, interval time.Duration) 
 	if interval <= 0 {
 		interval = 3 * time.Second
 	}
-	go func() {
+	n.startBG(func() {
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 		for {
@@ -568,15 +587,20 @@ func (n *Node) StartMeshSupervisor(ctx context.Context, interval time.Duration) 
 				n.superviseMesh()
 			}
 		}
-	}()
+	})
 }
 
-// StopMeshSupervisor stops all background mesh maintenance and expanding broadcasts.
+// StopMeshSupervisor stops all background mesh maintenance and expanding broadcasts,
+// waiting boundedly for tracked goroutines to exit.
 func (n *Node) StopMeshSupervisor() {
-	n.broadcaster.Stop()
+	n.bgMu.Lock()
+	n.bgStopped = true
+	n.bgMu.Unlock()
 	n.supervisorStopOnce.Do(func() {
 		close(n.supervisorStop)
 	})
+	n.broadcaster.Stop()
+	waitWGWithTimeout(&n.bgWG, stopWaitTimeout, n.log, "Node.StopMeshSupervisor")
 }
 
 func (n *Node) superviseMesh() {
@@ -629,7 +653,7 @@ func (n *Node) maintainGroupQuotas() {
 	}
 }
 
-func (n *Node) repairMeshFromPassive() {
+func (n *Node) repairMeshFromPassive(exclude ...string) {
 	if n.isStopped() || n.Transport == nil || len(n.Transport.Peers()) == 0 {
 		return
 	}
@@ -648,7 +672,23 @@ func (n *Node) repairMeshFromPassive() {
 	if deficit > 4 {
 		deficit = 4
 	}
-	cands := n.overlay.PickRepairCandidates(needed, deficit)
+	cands := n.overlay.PickRepairCandidates(needed, deficit+len(exclude))
+	if len(exclude) > 0 {
+		skip := make(map[string]bool, len(exclude))
+		for _, ex := range exclude {
+			skip[ex] = true
+		}
+		filtered := make([]PeerDescriptor, 0, len(cands))
+		for _, c := range cands {
+			if !skip[c.SignPub] {
+				filtered = append(filtered, c)
+				if len(filtered) >= deficit {
+					break
+				}
+			}
+		}
+		cands = filtered
+	}
 	n.dialCandidates(cands)
 }
 

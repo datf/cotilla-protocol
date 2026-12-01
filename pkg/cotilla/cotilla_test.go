@@ -28,10 +28,18 @@ func newMemoryTransport(addr string) *memoryTransport {
 }
 
 func (t *memoryTransport) Connect(other *memoryTransport) {
-	t.mu.Lock()
-	other.mu.Lock()
-	defer t.mu.Unlock()
-	defer other.mu.Unlock()
+	if other == nil || t == other {
+		return
+	}
+	// Acquire locks in canonical address order to prevent AB-BA deadlocks under concurrent connects.
+	first, second := t, other
+	if other.addr < t.addr {
+		first, second = other, t
+	}
+	first.mu.Lock()
+	second.mu.Lock()
+	defer second.mu.Unlock()
+	defer first.mu.Unlock()
 
 	t.peers[other.addr] = other
 	other.peers[t.addr] = t

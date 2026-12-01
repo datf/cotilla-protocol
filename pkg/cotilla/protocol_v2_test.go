@@ -200,6 +200,10 @@ func TestPublicAppSeeder_MultiPeerEncryptedManifestAndChunks(t *testing.T) {
 	clientBNode := NewNode(clientBID, "cotilla-app-dist-v1", seederKey, cfg, clientBTr, Hooks{
 		OnAppBundleReady: func(m *AppManifest, data []byte) { gotB <- data },
 	})
+	defer seederNode.StopMeshSupervisor()
+	defer relayNode.StopMeshSupervisor()
+	defer clientANode.StopMeshSupervisor()
+	defer clientBNode.StopMeshSupervisor()
 
 	bus.bind(seederID.Address(), seederNode)
 	bus.bind(relayID.Address(), relayNode)

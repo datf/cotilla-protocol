@@ -10,57 +10,110 @@ import (
 	"github.com/pion/webrtc/v4"
 )
 
-// TestPionTransport_ConcurrentCallbackAndGlare checks:
-// 1. Concurrent OnOpen/OnClose/OnStateChange registration and triggers are data-race free (-race).
-// 2. Duplicate CreateOffer while a handshake/open connection already exists rejects or prevents clobbering.
+// TestPionTransport_ConcurrentCallbackAndGlare checks across a 3-peer mesh:
+//  1. Concurrent OnOpen/OnClose/OnStateChange registration WHILE live WebRTC DataChannels
+//     are opening, transitioning state, and closing is data-race free (-race).
+//  2. Duplicate CreateOffer while a handshake/open connection already exists is rejected by glare guard.
 func TestPionTransport_ConcurrentCallbackAndGlare(t *testing.T) {
 	tr1 := New("peer-1", nil, nil)
 	tr2 := New("peer-2", nil, nil)
-	defer tr1.ClosePeer("peer-2")
-	defer tr2.ClosePeer("peer-1")
+	tr3 := New("peer-3", nil, nil)
+	defer tr1.Close()
+	defer tr2.Close()
+	defer tr3.Close()
 
-	var wg sync.WaitGroup
-	for i := 0; i < 16; i++ {
-		wg.Add(1)
+	stop := make(chan struct{})
+	var regWG sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		regWG.Add(1)
 		go func() {
-			defer wg.Done()
-			tr1.OnOpen(func(addr string) {})
-			tr1.OnClose(func(addr string) {})
-			tr1.OnStateChange(func(addr string, s webrtc.PeerConnectionState) {})
+			defer regWG.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					tr1.OnOpen(func(addr string) {})
+					tr1.OnClose(func(addr string) {})
+					tr1.OnStateChange(func(addr string, s webrtc.PeerConnectionState) {})
+				}
+			}
 		}()
 	}
-	wg.Wait()
 
-	sdp1, err := tr1.CreateOffer("peer-2")
-	if err != nil {
-		t.Fatalf("first CreateOffer failed: %v", err)
-	}
-	if sdp1 == "" {
-		t.Fatalf("empty offer SDP")
+	// Perform live WebRTC handshakes (1<->2 and 1<->3) concurrently with callback mutation.
+	connectPair := func(a, b *PionTransport, aAddr, bAddr string) {
+		t.Helper()
+		offer, err := a.CreateOffer(bAddr)
+		if err != nil {
+			t.Fatalf("CreateOffer %s->%s: %v", aAddr, bAddr, err)
+		}
+		if offer == "" {
+			t.Fatalf("empty offer SDP")
+		}
+		ans, err := b.AcceptOffer(aAddr, offer)
+		if err != nil {
+			t.Fatalf("AcceptOffer %s<-%s: %v", bAddr, aAddr, err)
+		}
+		if err := a.AcceptAnswer(bAddr, ans); err != nil {
+			t.Fatalf("AcceptAnswer %s<-%s: %v", aAddr, bAddr, err)
+		}
 	}
 
-	// Second concurrent CreateOffer to the same active/pending peer must NOT silently teardown active PC!
+	connectPair(tr1, tr2, "peer-1", "peer-2")
+	connectPair(tr1, tr3, "peer-1", "peer-3")
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if len(tr1.Peers()) >= 2 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if len(tr1.Peers()) < 2 {
+		close(stop)
+		regWG.Wait()
+		t.Fatalf("expected tr1 to open 2 DataChannels, got %d", len(tr1.Peers()))
+	}
+
+	// Duplicate CreateOffer to active peer must be rejected without tearing down the live PC.
 	if _, err := tr1.CreateOffer("peer-2"); err == nil {
-		t.Fatalf("expected second CreateOffer to active/pending peer to be rejected by glare guard")
+		close(stop)
+		regWG.Wait()
+		t.Fatalf("expected duplicate CreateOffer to active peer to be rejected by glare guard")
 	}
-	_ = time.Millisecond
+
+	// Close peer-2 while callback registration goroutines are still racing.
+	tr1.ClosePeer("peer-2")
+	time.Sleep(30 * time.Millisecond)
+
+	close(stop)
+	regWG.Wait()
 }
 
 func TestPionTransport_StaleOfferExpiryAllowsRetryAndGlareRecovery(t *testing.T) {
 	trHigh := New("peer-z", nil, nil)
 	trLow := New("peer-a", nil, nil)
-	defer trHigh.ClosePeer("peer-a")
-	defer trLow.ClosePeer("peer-z")
+	defer trHigh.Close()
+	defer trLow.Close()
 
 	// trHigh creates an initial offer to peer-a that is never answered (e.g. dropped offer or simultaneous glare).
-	if _, err := trHigh.CreateOffer("peer-a"); err != nil {
+	offerSDP, err := trHigh.CreateOffer("peer-a")
+	if err != nil {
 		t.Fatalf("initial CreateOffer failed: %v", err)
 	}
+	if pending := trHigh.PendingLocalOffer("peer-a"); pending != offerSDP {
+		t.Fatalf("expected PendingLocalOffer to return active local offer SDP for glare re-transmission")
+	}
 
-	// Expire the pending offer past defaultPendingOfferTTL without sleeping 15s.
+	// Expire the pending offer past defaultPendingOfferTTL without sleeping.
 	trHigh.mu.Lock()
 	trHigh.conns["peer-a"].createdAt = time.Now().Add(-defaultPendingOfferTTL - time.Second)
 	trHigh.mu.Unlock()
+
+	if pending := trHigh.PendingLocalOffer("peer-a"); pending != "" {
+		t.Fatalf("expected expired pending offer to return empty PendingLocalOffer")
+	}
 
 	// 1. After pending expiry, trHigh (even though impolite peer-z > peer-a) must accept a fresh remote offer cleanly.
 	lowOffer, err := trLow.CreateOffer("peer-z")
@@ -77,7 +130,7 @@ func TestPionTransport_StaleOfferExpiryAllowsRetryAndGlareRecovery(t *testing.T)
 
 	// 2. Also verify a stale un-answered offer no longer blocks CreateOffer indefinitely.
 	trRetry := New("peer-m", nil, nil)
-	defer trRetry.ClosePeer("peer-b")
+	defer trRetry.Close()
 	if _, err := trRetry.CreateOffer("peer-b"); err != nil {
 		t.Fatalf("trRetry first CreateOffer failed: %v", err)
 	}

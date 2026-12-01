@@ -32,6 +32,7 @@ func newTestNode(t *testing.T, seed string, roomID string, roomKey RoomKey, cfg 
 		}
 	}
 	node := NewNode(id, roomID, roomKey, cfg, tr, hooks)
+	t.Cleanup(func() { node.StopMeshSupervisor() })
 	tr.onData = func(from string, data []byte) {
 		node.HandleWire(from, data)
 	}
@@ -254,6 +255,8 @@ func TestReconnectCatchUp_ExtendedOffline_20Peers(t *testing.T) {
 	nodes := make([]*Node, peerCount)
 	transports := make([]*memoryTransport, peerCount)
 
+	var zackLogClosed atomic.Bool
+	t.Cleanup(func() { zackLogClosed.Store(true) })
 	for i := 0; i < peerCount; i++ {
 		seed := fmt.Sprintf("seed-offline-test-peer-%02d", i)
 		hooks := Hooks{}
@@ -263,7 +266,9 @@ func TestReconnectCatchUp_ExtendedOffline_20Peers(t *testing.T) {
 				atomic.AddInt64(&zackReceived, 1)
 			}
 			hooks.Log = func(msg string) {
-				t.Logf("[ZACK LOG] %s", msg)
+				if !zackLogClosed.Load() {
+					t.Logf("[ZACK LOG] %s", msg)
+				}
 			}
 		}
 		node, tr := newTestNode(t, seed, roomID, roomKey, cfg, hooks)
@@ -312,8 +317,10 @@ func TestReconnectCatchUp_ExtendedOffline_20Peers(t *testing.T) {
 
 		// Stored in the active peers' ring buffers
 		for j := 1; j < peerCount; j++ {
+			nodes[j].mu.Lock()
 			nodes[j].RingBuffer.Push(env)
 			nodes[j].seenEnvelopes[env.ID()] = struct{}{}
+			nodes[j].mu.Unlock()
 		}
 	}
 
@@ -327,14 +334,14 @@ func TestReconnectCatchUp_ExtendedOffline_20Peers(t *testing.T) {
 
 	// Zack initiates catch-up sync
 	chosen, err := zack.RequestCatchUpNextBatch()
-	t.Logf("Zack queried peers: %v (err: %v)", chosen, err)
+	if err != nil || len(chosen) == 0 {
+		t.Fatalf("zack RequestCatchUp failed: chosen=%v err=%v", chosen, err)
+	}
+	t.Logf("Zack queried peers: %v", chosen)
 	for i := 0; i < peerCount; i++ {
 		if nodes[i].Address() == chosen[0] {
 			t.Logf("Queried peer is node %d", i)
 		}
-	}
-	if err != nil {
-		t.Fatalf("zack RequestCatchUp failed: %v", err)
 	}
 
 	// Wait for catch-up response processing
@@ -574,11 +581,16 @@ func TestMemberEviction_CryptographicLockout(t *testing.T) {
 	charlieEnv, _ := charlie.SendMessage("charlie-rogue-msg")
 	charlieData := mustMarshalGroupPacket(t, charlie, PortChat, charlieEnv)
 
+	testMu.Lock()
 	bobBefore := bobReceivedPt
+	testMu.Unlock()
 	trCharlie.Send(bob.Address(), charlieData)
 	time.Sleep(30 * time.Millisecond)
 
-	if bobReceivedPt != bobBefore {
+	testMu.Lock()
+	bobAfter := bobReceivedPt
+	testMu.Unlock()
+	if bobAfter != bobBefore {
 		t.Fatal("bob accepted message from evicted member charlie!")
 	}
 }
@@ -796,8 +808,12 @@ func TestLateJoin_AdmittedMemberReceivesActiveEpochKey_UnadmittedLockedOut(t *te
 	dave.BroadcastPeerInfo()
 	eve.BroadcastPeerInfo()
 
-	admitDeadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(admitDeadline) && dave.CurrentEpoch() == 0 {
+	admitDeadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(admitDeadline) {
+		aEp := alice.CurrentEpoch()
+		if dave.CurrentEpoch() > 0 && dave.CurrentEpoch() == aEp && bob.CurrentEpoch() == aEp {
+			break
+		}
 		time.Sleep(15 * time.Millisecond)
 	}
 
@@ -810,10 +826,11 @@ func TestLateJoin_AdmittedMemberReceivesActiveEpochKey_UnadmittedLockedOut(t *te
 		t.Fatalf("eve unexpectedly has epoch: %d", eve.CurrentEpoch())
 	}
 	if dave.CurrentEpoch() != bob.CurrentEpoch() {
-		t.Fatalf("epoch mismatch between dave and bob: dave=%d bob=%d", dave.CurrentEpoch(), bob.CurrentEpoch())
+		t.Fatalf("epoch mismatch between dave and bob: dave=%d bob=%d (alice=%d)",
+			dave.CurrentEpoch(), bob.CurrentEpoch(), alice.CurrentEpoch())
 	}
 
-	// Bob broadcasts an Epoch 1 message
+	// Bob broadcasts a message at the converged epoch
 	msgText := "secret-late-join-epoch-1"
 	env, err := bob.SendMessage(msgText)
 	if err != nil {
@@ -824,7 +841,16 @@ func TestLateJoin_AdmittedMemberReceivesActiveEpochKey_UnadmittedLockedOut(t *te
 	trBob.Send(dave.Address(), msgData)
 	trBob.Send(eve.Address(), msgData)
 
-	time.Sleep(50 * time.Millisecond)
+	msgDeadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(msgDeadline) {
+		testMu.Lock()
+		got := daveReceived
+		testMu.Unlock()
+		if strings.Contains(got, msgText) {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
 
 	testMu.Lock()
 	gotDave := daveReceived

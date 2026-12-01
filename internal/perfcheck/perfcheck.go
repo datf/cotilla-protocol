@@ -37,6 +37,9 @@ func ForceGC() {
 // blocked goroutines whose synchronization primitives are unreachable from live code.
 func AssertNoGoroutineLeaks(t testing.TB) {
 	t.Helper()
+	if t.Failed() {
+		return
+	}
 	ForceGC()
 	time.Sleep(30 * time.Millisecond)
 	ForceGC()
@@ -53,6 +56,15 @@ func AssertNoGoroutineLeaks(t testing.TB) {
 	t.Fatalf("perfcheck: detected %d leaked goroutine(s):\n%s", prof.Count(), buf.String())
 }
 
+// RegisterLeakCheck schedules AssertNoGoroutineLeaks via t.Cleanup so that when called at the
+// start of a test, it executes strictly AFTER all defers and subsequent t.Cleanup resource teardowns.
+func RegisterLeakCheck(t testing.TB) {
+	t.Helper()
+	t.Cleanup(func() {
+		AssertNoGoroutineLeaks(t)
+	})
+}
+
 // GoroutineBaseline captures the initial goroutine count before a test starts.
 type GoroutineBaseline struct {
 	Start int
@@ -67,6 +79,9 @@ func CaptureGoroutines() GoroutineBaseline {
 // AssertSettled polls until NumGoroutine() <= Start + maxDelta or fails on timeout.
 func (b GoroutineBaseline) AssertSettled(t testing.TB, maxDelta int, timeout time.Duration) int {
 	t.Helper()
+	if t.Failed() {
+		return runtime.NumGoroutine()
+	}
 	deadline := time.Now().Add(timeout)
 	cur := runtime.NumGoroutine()
 	for time.Now().Before(deadline) {
@@ -102,6 +117,19 @@ func TakeHeapSnapshot() HeapSnapshot {
 		HeapAllocKB: ms.HeapAlloc / 1024,
 		HeapInuseKB: ms.HeapInuse / 1024,
 		HeapObjects: ms.HeapObjects,
+	}
+}
+
+// AssertHeapGrowthBounded verifies that live heap growth between before and after does not exceed maxDeltaKB.
+func AssertHeapGrowthBounded(t testing.TB, before, after HeapSnapshot, maxDeltaKB uint64, label string) {
+	t.Helper()
+	if after.HeapAllocKB <= before.HeapAllocKB {
+		return
+	}
+	delta := after.HeapAllocKB - before.HeapAllocKB
+	if delta > maxDeltaKB {
+		t.Fatalf("perfcheck: %s heap growth %d KB exceeded budget %d KB (%d KB -> %d KB)",
+			label, delta, maxDeltaKB, before.HeapAllocKB, after.HeapAllocKB)
 	}
 }
 

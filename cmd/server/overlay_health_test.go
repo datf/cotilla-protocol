@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/datf/cotilla-protocol/internal/signaling"
 	cot "github.com/datf/cotilla-protocol/pkg/cotilla"
 	"github.com/datf/cotilla-protocol/pkg/cotillartc"
 )
@@ -51,26 +52,24 @@ func (m *mockPeerTransport) AddPeer(addr string) {
 }
 
 func TestSignaling_ZeroAnchors_RetainsIncomingPeersInPool(t *testing.T) {
-	hub := newSignalingHubWithTarget(3)
-	defer hub.closeAll()
-	ts := httptest.NewServer(http.HandlerFunc(hub.handleHealth))
+	hub := signaling.NewHubWithTarget(3)
+	defer hub.Close()
+	ts := httptest.NewServer(http.HandlerFunc(hub.HandleHealth))
 	defer ts.Close()
 
 	peers := []string{"alice-addr", "bob-addr", "charlie-addr"}
 	for _, p := range peers {
-		hub.handlePeerOpen(p)
+		hub.HandlePeerOpen(p)
 	}
 
-	hub.mu.Lock()
-	if len(hub.anchorPool) != 3 {
-		t.Fatalf("expected 3 peers preserved in anchorPool, got %d", len(hub.anchorPool))
+	if len(hub.Anchors()) != 3 {
+		t.Fatalf("expected 3 peers preserved in anchorPool, got %d", len(hub.Anchors()))
 	}
 	for _, p := range peers {
-		if !hub.anchorPool[p] {
+		if !hub.HasAnchor(p) {
 			t.Fatalf("peer %s not found in anchorPool", p)
 		}
 	}
-	hub.mu.Unlock()
 
 	res, err := http.Get(ts.URL)
 	if err != nil {
@@ -90,61 +89,55 @@ func TestSignaling_ZeroAnchors_RetainsIncomingPeersInPool(t *testing.T) {
 }
 
 func TestSignaling_AnchorPoolFull_IntroducesNewcomerAsLeaf(t *testing.T) {
-	hub := newSignalingHubWithTarget(3)
-	defer hub.closeAll()
+	hub := signaling.NewHubWithTarget(3)
+	defer hub.Close()
 
-	hub.handlePeerOpen("anchor-1")
-	hub.handlePeerOpen("anchor-2")
-	hub.handlePeerOpen("anchor-3")
+	hub.HandlePeerOpen("anchor-1")
+	hub.HandlePeerOpen("anchor-2")
+	hub.HandlePeerOpen("anchor-3")
 
-	hub.handlePeerOpen("newcomer-4")
+	hub.HandlePeerOpen("newcomer-4")
 
-	hub.mu.Lock()
-	defer hub.mu.Unlock()
-	if len(hub.anchorPool) != 3 {
-		t.Fatalf("anchor pool should remain 3, got %d", len(hub.anchorPool))
+	if len(hub.Anchors()) != 3 {
+		t.Fatalf("anchor pool should remain 3, got %d", len(hub.Anchors()))
 	}
-	if hub.anchorPool["newcomer-4"] {
+	if hub.HasAnchor("newcomer-4") {
 		t.Fatalf("newcomer-4 should NOT be in anchor pool")
 	}
 }
 
 func TestSignaling_AnchorDisconnect_NextPeerFillsSlot(t *testing.T) {
-	hub := newSignalingHubWithTarget(3)
-	defer hub.closeAll()
+	hub := signaling.NewHubWithTarget(3)
+	defer hub.Close()
 
-	hub.handlePeerOpen("anchor-1")
-	hub.handlePeerOpen("anchor-2")
-	hub.handlePeerOpen("anchor-3")
+	hub.HandlePeerOpen("anchor-1")
+	hub.HandlePeerOpen("anchor-2")
+	hub.HandlePeerOpen("anchor-3")
 
-	hub.handlePeerClose("anchor-1")
+	hub.HandlePeerClose("anchor-1")
 
-	hub.mu.Lock()
-	if len(hub.anchorPool) != 2 {
-		t.Fatalf("expected 2 anchors after disconnect, got %d", len(hub.anchorPool))
+	if len(hub.Anchors()) != 2 {
+		t.Fatalf("expected 2 anchors after disconnect, got %d", len(hub.Anchors()))
 	}
-	hub.mu.Unlock()
 
 	// Next arriving peer fills the vacant slot
-	hub.handlePeerOpen("anchor-4")
+	hub.HandlePeerOpen("anchor-4")
 
-	hub.mu.Lock()
-	defer hub.mu.Unlock()
-	if len(hub.anchorPool) != 3 {
-		t.Fatalf("expected 3 anchors after anchor-4 fills slot, got %d", len(hub.anchorPool))
+	if len(hub.Anchors()) != 3 {
+		t.Fatalf("expected 3 anchors after anchor-4 fills slot, got %d", len(hub.Anchors()))
 	}
-	if !hub.anchorPool["anchor-4"] {
+	if !hub.HasAnchor("anchor-4") {
 		t.Fatalf("expected anchor-4 to be retained in anchorPool")
 	}
 }
 
 func TestSignaling_AnchorDisconnect_DeficitReconnectAndTopology(t *testing.T) {
-	hub := newSignalingHubWithTarget(3)
-	defer hub.closeAll()
+	hub := signaling.NewHubWithTarget(3)
+	defer hub.Close()
 
 	anchors := []string{"anchor-1", "anchor-2", "anchor-3"}
 	for _, a := range anchors {
-		hub.handlePeerOpen(a)
+		hub.HandlePeerOpen(a)
 	}
 
 	peerTransports := make(map[string]*mockPeerTransport)
@@ -157,28 +150,24 @@ func TestSignaling_AnchorDisconnect_DeficitReconnectAndTopology(t *testing.T) {
 	}
 
 	// Anchor 1 disconnects
-	hub.handlePeerClose("anchor-1")
+	hub.HandlePeerClose("anchor-1")
 	for _, tr := range peerTransports {
 		tr.ClosePeer("anchor-1")
 	}
 
-	hub.mu.Lock()
-	if len(hub.anchorPool) != 2 {
-		t.Fatalf("expected 2 anchors in signaling server after disconnect, got %d", len(hub.anchorPool))
+	if len(hub.Anchors()) != 2 {
+		t.Fatalf("expected 2 anchors in signaling server after disconnect, got %d", len(hub.Anchors()))
 	}
-	hub.mu.Unlock()
 
 	// New peer Dave connects and fills the vacant anchor slot
-	hub.handlePeerOpen("dave")
+	hub.HandlePeerOpen("dave")
 
-	hub.mu.Lock()
-	if len(hub.anchorPool) != 3 {
-		t.Fatalf("expected 3 anchors, got %d", len(hub.anchorPool))
+	if len(hub.Anchors()) != 3 {
+		t.Fatalf("expected 3 anchors, got %d", len(hub.Anchors()))
 	}
-	if !hub.anchorPool["dave"] {
+	if !hub.HasAnchor("dave") {
 		t.Fatalf("expected dave to fill vacant anchor slot in anchorPool")
 	}
-	hub.mu.Unlock()
 
 	peerTransports["bob"].AddPeer("dave")
 	peerTransports["charlie"].AddPeer("dave")
@@ -194,12 +183,12 @@ func TestSignaling_AnchorDisconnect_DeficitReconnectAndTopology(t *testing.T) {
 // TestSignaling_ServerQueriesPeersWhenLowAndReplenishes verifies that when the anchor pool
 // drops below target, the server sends FrameAnchorSolicit over WebRTC DataChannels.
 func TestSignaling_ServerQueriesPeersWhenLowAndReplenishes(t *testing.T) {
-	hub := newSignalingHubWithTarget(3)
-	hub.queryCooldown = 50 * time.Millisecond
-	defer hub.closeAll()
+	hub := signaling.NewHubWithTarget(3)
+	hub.SetQueryCooldown(50 * time.Millisecond)
+	defer hub.Close()
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("/ws", hub.handleWS)
+	mux.HandleFunc("/ws", hub.HandleWS)
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
 
@@ -238,19 +227,13 @@ func TestSignaling_ServerQueriesPeersWhenLowAndReplenishes(t *testing.T) {
 	// Wait for all 3 anchors to connect over DataChannel and be registered in anchorPool
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {
-		hub.mu.Lock()
-		count := len(hub.anchorPool)
-		hub.mu.Unlock()
-		if count == 3 {
+		if len(hub.Anchors()) == 3 {
 			break
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
 
-	hub.mu.Lock()
-	count := len(hub.anchorPool)
-	hub.mu.Unlock()
-	if count != 3 {
+	if count := len(hub.Anchors()); count != 3 {
 		t.Fatalf("expected 3 anchors in anchor pool, got %d", count)
 	}
 
@@ -280,7 +263,7 @@ func TestSignaling_ServerQueriesPeersWhenLowAndReplenishes(t *testing.T) {
 	trs[1].Close()
 
 	// Solicit anchors manually or via supervisor
-	go hub.solicitAnchorsOverDataChannel()
+	go hub.SolicitAnchors()
 
 	select {
 	case sol := <-solicitCh:
@@ -294,13 +277,13 @@ func TestSignaling_ServerQueriesPeersWhenLowAndReplenishes(t *testing.T) {
 	}
 }
 
-// TestSignaling_HubCloseQuiescesAsyncSolicitAndCallbacks verifies that hub.closeAll()
+// TestSignaling_HubCloseQuiescesAsyncSolicitAndCallbacks verifies that hub.Close()
 // deterministically stops background anchor solicitation goroutines and prevents
 // post-close solicitations from bleeding into subsequent tests.
 func TestSignaling_HubCloseQuiescesAsyncSolicitAndCallbacks(t *testing.T) {
-	hub := newSignalingHubWithTarget(3)
+	hub := signaling.NewHubWithTarget(3)
 	mux := http.NewServeMux()
-	mux.HandleFunc("/ws", hub.handleWS)
+	mux.HandleFunc("/ws", hub.HandleWS)
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
 
@@ -339,20 +322,20 @@ func TestSignaling_HubCloseQuiescesAsyncSolicitAndCallbacks(t *testing.T) {
 
 	time.Sleep(100 * time.Millisecond)
 
-	// Close 2 anchors and immediately shut down the hub; closeAll() must quiesce all async solicit work.
+	// Close 2 anchors and immediately shut down the hub; Close() must quiesce all async solicit work.
 	trs[0].Close()
 	trs[1].Close()
-	hub.closeAll()
+	hub.Close()
 
 	closedFlag.Lock()
 	hubClosed = true
 	closedFlag.Unlock()
 
-	// Calling solicitAnchorsOverDataChannel after closeAll must be a strict no-op.
-	hub.solicitAnchorsOverDataChannel()
+	// Calling SolicitAnchors after Close must be a strict no-op.
+	hub.SolicitAnchors()
 	select {
 	case <-postCloseSolicits:
-		t.Fatalf("received PortAnchorSolicit after hub.closeAll() returned")
+		t.Fatalf("received PortAnchorSolicit after hub.Close() returned")
 	case <-time.After(150 * time.Millisecond):
 	}
 }

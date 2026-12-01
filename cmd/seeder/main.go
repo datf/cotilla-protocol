@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"syscall"
 	"time"
@@ -42,6 +43,10 @@ type SeederDaemon struct {
 	currentM     *cotilla.AppManifest
 	bundleBytes  []byte
 	solicitCh    chan struct{}
+	lifeMu       sync.Mutex
+	loopCancel   context.CancelFunc
+	loopWG       sync.WaitGroup
+	closed       bool
 }
 
 func main() {
@@ -356,13 +361,54 @@ func NewSeederDaemon(opts SeederOptions) (*SeederDaemon, error) {
 }
 
 func (d *SeederDaemon) Start(ctx context.Context) {
-	go d.bootstrapLoop(ctx)
-	d.node.StartMeshSupervisor(ctx, 3*time.Second)
+	d.lifeMu.Lock()
+	if d.closed {
+		d.lifeMu.Unlock()
+		return
+	}
+	loopCtx, cancel := context.WithCancel(ctx)
+	d.loopCancel = cancel
+	d.loopWG.Add(1)
+	d.lifeMu.Unlock()
+
+	go func() {
+		defer d.loopWG.Done()
+		d.bootstrapLoop(loopCtx)
+	}()
+	d.node.StartMeshSupervisor(loopCtx, 3*time.Second)
 }
 
 func (d *SeederDaemon) Close() {
-	d.node.StopMeshSupervisor()
-	d.transport.Close()
+	d.lifeMu.Lock()
+	if d.closed {
+		d.lifeMu.Unlock()
+		return
+	}
+	d.closed = true
+	cancel := d.loopCancel
+	d.lifeMu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if d.node != nil {
+		d.node.StopMeshSupervisor()
+	}
+	if d.transport != nil {
+		d.transport.Close()
+	}
+	done := make(chan struct{})
+	go func() {
+		d.loopWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		buf := make([]byte, 64*1024)
+		n := runtime.Stack(buf, true)
+		log.Printf("[Seeder] ERROR: Close() timed out waiting for bootstrapLoop after 3s:\n%s", string(buf[:n]))
+	}
 }
 
 func (d *SeederDaemon) loadBundleAndManifest() error {

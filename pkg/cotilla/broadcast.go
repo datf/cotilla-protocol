@@ -1,9 +1,34 @@
 package cotilla
 
 import (
+	"fmt"
+	"os"
+	"runtime"
 	"sync"
 	"time"
 )
+
+const stopWaitTimeout = 3 * time.Second
+
+func waitWGWithTimeout(wg *sync.WaitGroup, timeout time.Duration, logFn func(string, ...any), label string) {
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(timeout):
+		buf := make([]byte, 64*1024)
+		n := runtime.Stack(buf, true)
+		msg := fmt.Sprintf("cotilla: ERROR: %s timed out waiting for background goroutines after %v:\n%s", label, timeout, string(buf[:n]))
+		if logFn != nil {
+			logFn("%s", msg)
+		} else {
+			_, _ = fmt.Fprintln(os.Stderr, msg)
+		}
+	}
+}
 
 // BroadcastEmitFunc builds and transmits one attempt of a broadcast with the given TTL and peer fanout.
 type BroadcastEmitFunc func(ttl int, fanout int)
@@ -24,6 +49,7 @@ type ExpandingBroadcaster struct {
 	cfg     Config
 	jobs    map[string]*broadcastJob
 	stopped bool
+	wg      sync.WaitGroup
 }
 
 // NewExpandingBroadcaster creates a scheduler bound to cfg.
@@ -53,9 +79,13 @@ func (b *ExpandingBroadcaster) Start(tag string, maxTTL int, emit BroadcastEmitF
 		prev.stop()
 	}
 	b.jobs[tag] = job
+	b.wg.Add(1)
 	b.mu.Unlock()
 
-	go b.runLoop(tag, maxTTL, job, emit)
+	go func() {
+		defer b.wg.Done()
+		b.runLoop(tag, maxTTL, job, emit)
+	}()
 }
 
 // MarkSatisfied cancels an in-flight expanding broadcast once a valid reply is received.
@@ -69,7 +99,7 @@ func (b *ExpandingBroadcaster) MarkSatisfied(tag string) {
 	}
 }
 
-// Stop cancels all active expanding-ring broadcasts.
+// Stop cancels all active expanding-ring broadcasts and waits boundedly for them to exit.
 func (b *ExpandingBroadcaster) Stop() {
 	b.mu.Lock()
 	b.stopped = true
@@ -79,6 +109,7 @@ func (b *ExpandingBroadcaster) Stop() {
 	for _, j := range jobs {
 		j.stop()
 	}
+	waitWGWithTimeout(&b.wg, stopWaitTimeout, nil, "ExpandingBroadcaster.Stop")
 }
 
 func (b *ExpandingBroadcaster) runLoop(tag string, maxTTL int, job *broadcastJob, emit BroadcastEmitFunc) {

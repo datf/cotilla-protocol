@@ -1,9 +1,9 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -15,16 +15,19 @@ import (
 	"testing"
 	"time"
 
-	"github.com/coder/websocket"
 	"github.com/datf/cotilla-protocol/internal/perfcheck"
+	"github.com/datf/cotilla-protocol/internal/signaling"
 	"github.com/datf/cotilla-protocol/pkg/cotilla"
 	"github.com/datf/cotilla-protocol/pkg/cotillartc"
 )
 
 // TestPerf_Seeder_ConcurrentWavesAndLeaks benchmarks SeederDaemon serving a ~320 KB bundle
-// to concurrent 3-peer leecher waves over real Pion WebRTC DataChannels and checks for leaks.
+// to concurrent multi-peer leecher waves over real Pion WebRTC DataChannels against the
+// production signaling.Hub, lets the library's own BootstrapApp + ExpandingBroadcaster drive
+// manifest discovery, verifies swarm failover after SeederDaemon stops, and checks bounded
+// heap growth and 0 goroutine leaks.
 func TestPerf_Seeder_ConcurrentWavesAndLeaks(t *testing.T) {
-	defer perfcheck.AssertNoGoroutineLeaks(t)
+	perfcheck.RegisterLeakCheck(t)
 	baseG := perfcheck.CaptureGoroutines()
 
 	bundleSize := 320 * 1024 // matches cotilla-svelte.html single-file bundle
@@ -57,8 +60,16 @@ func TestPerf_Seeder_ConcurrentWavesAndLeaks(t *testing.T) {
 		t.Fatalf("write manifest: %v", err)
 	}
 
-	sigSrv, stopSig := newMiniSignalingServer(t)
-	defer stopSig()
+	hub := signaling.NewHubWithTarget(8)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/ws", hub.HandleWS)
+	mux.HandleFunc("/health", hub.HandleHealth)
+	sigSrv := httptest.NewServer(mux)
+	t.Cleanup(func() {
+		hub.Close()
+		sigSrv.Close()
+		baseG.AssertSettled(t, 8, 8*time.Second)
+	})
 	wsURL := "ws" + strings.TrimPrefix(sigSrv.URL, "http") + "/ws"
 
 	seeder, err := NewSeederDaemon(SeederOptions{
@@ -70,9 +81,11 @@ func TestPerf_Seeder_ConcurrentWavesAndLeaks(t *testing.T) {
 		t.Fatalf("NewSeederDaemon: %v", err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+	t.Cleanup(func() {
+		cancel()
+		seeder.Close()
+	})
 	seeder.Start(ctx)
-	defer seeder.Close()
 
 	// Wait for seeder to connect to signaling.
 	deadline := time.Now().Add(10 * time.Second)
@@ -87,14 +100,27 @@ func TestPerf_Seeder_ConcurrentWavesAndLeaks(t *testing.T) {
 	var totalBytes atomic.Int64
 	totalStart := time.Now()
 
-	for w := 0; w < waves; w++ {
+	type leecherHandle struct {
+		node *cotilla.Node
+		tr   *cotillartc.PionTransport
+	}
+	var swarmHolders []*leecherHandle
+	t.Cleanup(func() {
+		for _, h := range swarmHolders {
+			h.node.StopMeshSupervisor()
+			h.tr.Close()
+		}
+	})
+
+	runWave := func(waveIdx int, keepAlive bool) {
 		waveStart := time.Now()
 		var wg sync.WaitGroup
 		var errs atomic.Int64
+		var holdersMu sync.Mutex
 
 		for p := 0; p < peersPerWave; p++ {
 			wg.Add(1)
-			go func(idx int) {
+			go func() {
 				defer wg.Done()
 				id, _ := cotilla.NewIdentity()
 				doneCh := make(chan []byte, 1)
@@ -105,9 +131,9 @@ func TestPerf_Seeder_ConcurrentWavesAndLeaks(t *testing.T) {
 						node.HandleWire(from, data)
 					}
 				})
-				defer tr.Close()
-
-				node = cotilla.NewNode(id, cotilla.DefaultAppDistRoomID, cotilla.AppDistRoomKeyFor(cotilla.DefaultAppDistRoomID), cotilla.DefaultConfig(), tr, cotilla.Hooks{
+				cfg := cotilla.DefaultConfig()
+				cfg.BroadcastHopTimeout = 120 * time.Millisecond
+				node = cotilla.NewNode(id, cotilla.DefaultAppDistRoomID, cotilla.AppDistRoomKeyFor(cotilla.DefaultAppDistRoomID), cfg, tr, cotilla.Hooks{
 					OnAppBundleReady: func(m *cotilla.AppManifest, data []byte) {
 						if err := cotilla.VerifyAppBundleWithKeys(m, data, []string{pubHex}, "cotilla-svelte", "1.0.0", "stable", 1, time.Now().UnixMilli()); err == nil {
 							select {
@@ -117,11 +143,16 @@ func TestPerf_Seeder_ConcurrentWavesAndLeaks(t *testing.T) {
 						}
 					},
 				})
+				cleanupPeer := func() {
+					node.StopMeshSupervisor()
+					tr.Close()
+				}
 				tr.OnOpen(func(addr string) {
 					node.AddPeer(addr)
 					if node.IsGatewayPeer(addr) {
 						node.QueryPeers()
 					} else {
+						// Kick manifest discovery once the first mesh peer opens; ExpandingBroadcaster handles retries.
 						node.RequestAppManifest(cotilla.DefaultAppDistRoomID, "cotilla-svelte", "stable", 1)
 					}
 				})
@@ -135,6 +166,7 @@ func TestPerf_Seeder_ConcurrentWavesAndLeaks(t *testing.T) {
 					SeederGroup:     cotilla.SeederGroupConfig{Name: cotilla.DefaultAppDistRoomID, Channel: "stable"},
 				}); err != nil {
 					errs.Add(1)
+					cleanupPeer()
 					return
 				}
 
@@ -142,127 +174,65 @@ func TestPerf_Seeder_ConcurrentWavesAndLeaks(t *testing.T) {
 				defer dCancel()
 				if _, err := cotillartc.DialSignalingWS(dCtx, wsURL, id, tr, node); err != nil {
 					errs.Add(1)
+					cleanupPeer()
 					return
 				}
 
-				tick := time.NewTicker(400 * time.Millisecond)
-				defer tick.Stop()
-				timeout := time.NewTimer(20 * time.Second)
-				defer timeout.Stop()
-				for {
-					select {
-					case got := <-doneCh:
-						totalBytes.Add(int64(len(got)))
-						node.StopMeshSupervisor()
-						return
-					case <-tick.C:
-						node.RequestAppManifest(cotilla.DefaultAppDistRoomID, "cotilla-svelte", "stable", 1)
-					case <-timeout.C:
+				select {
+				case got := <-doneCh:
+					if !bytes.Equal(got, bundleBytes) {
 						errs.Add(1)
-						node.StopMeshSupervisor()
+						cleanupPeer()
 						return
 					}
+					totalBytes.Add(int64(len(got)))
+					if keepAlive {
+						holdersMu.Lock()
+						swarmHolders = append(swarmHolders, &leecherHandle{node: node, tr: tr})
+						holdersMu.Unlock()
+					} else {
+						cleanupPeer()
+					}
+				case <-time.After(20 * time.Second):
+					errs.Add(1)
+					cleanupPeer()
 				}
-			}(p)
+			}()
 		}
 		wg.Wait()
 		if e := errs.Load(); e > 0 {
-			t.Fatalf("wave %d had %d failed leecher(s)", w, e)
+			t.Fatalf("wave %d had %d failed leecher(s)", waveIdx, e)
 		}
-		t.Logf("Seeder Wave %d (%d concurrent peers x %d KB) completed in %v", w+1, peersPerWave, bundleSize/1024, time.Since(waveStart))
+		t.Logf("Seeder Wave %d (%d concurrent peers x %d KB, keepAlive=%v) completed in %v",
+			waveIdx+1, peersPerWave, bundleSize/1024, keepAlive, time.Since(waveStart))
 	}
+
+	for w := 0; w < waves; w++ {
+		// Keep the final seeder-backed wave online so they act as swarm seeders after SeederDaemon stops.
+		runWave(w, w == waves-1)
+	}
+
+	// Stop SeederDaemon and verify a fresh swarm-only failover wave downloads purely from prior leechers.
+	cancel()
+	seeder.Close()
+	// Reset context for the swarm-only wave's signaling dials.
+	ctx, cancel = context.WithCancel(context.Background())
+	runWave(waves, false)
 
 	elapsed := time.Since(totalStart)
 	heapEnd := perfcheck.TakeHeapSnapshot()
 	mbps := float64(totalBytes.Load()) / (1024 * 1024) / elapsed.Seconds()
 
-	cancel()
-	seeder.Close()
-	stopSig()
-	baseG.AssertSettled(t, 8, 8*time.Second)
-
-	t.Logf("Seeder Total: %d waves x %d peers = %.2f MB in %v (%.2f MB/s) | Heap: %d -> %d KB",
-		waves, peersPerWave, float64(totalBytes.Load())/(1024*1024), elapsed, mbps, heapStart.HeapAllocKB, heapEnd.HeapAllocKB)
-}
-
-func newMiniSignalingServer(t *testing.T) (*httptest.Server, func()) {
-	t.Helper()
-	hubID, _ := cotilla.NewIdentity()
-	var hubTr *cotillartc.PionTransport
-	var hubNode *cotilla.Node
-	hubTr = cotillartc.New(hubID.Address(), nil, func(from string, data []byte) {
-		if hubNode != nil {
-			hubNode.HandleWire(from, data)
-		}
-	})
-	hubNode = cotilla.NewNode(hubID, "", cotilla.RoomKey{}, cotilla.DefaultConfig(), hubTr, cotilla.Hooks{})
-	hubTr.OnOpen(func(peer string) {
-		hubNode.AddPeer(peer)
-		intro := cotilla.RootIntroFrame{AnchorPeers: hubTr.Peers(), IsAnchor: true}
-		if pkt, err := cotilla.NewPlainPacket(hubID, peer, cotilla.PortRootIntro, 1, intro); err == nil {
-			if raw, err := cotilla.MarshalPacket(pkt); err == nil {
-				_ = hubTr.Send(peer, raw)
-			}
-		}
-	})
-	hubTr.OnClose(func(peer string) { hubNode.RemovePeer(peer) })
-
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/ws" {
-			http.NotFound(w, r)
-			return
-		}
-		conn, err := websocket.Accept(w, r, nil)
-		if err != nil {
-			return
-		}
-		defer conn.CloseNow()
-		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
-		defer cancel()
-
-		_, rawReg, err := conn.Read(ctx)
-		if err != nil {
-			return
-		}
-		var reg struct {
-			Peer string `json:"peer"`
-		}
-		if json.Unmarshal(rawReg, &reg) != nil || reg.Peer == "" {
-			return
-		}
-		sdp, err := hubTr.CreateOffer(reg.Peer)
-		if err != nil {
-			return
-		}
-		ts := time.Now().UnixMilli()
-		sig := hex.EncodeToString(hubID.Sign(cotilla.CanonicalSignalingMsg("offer", hubID.Address(), reg.Peer, sdp, ts)))
-		offerBytes, _ := json.Marshal(map[string]any{
-			"type": "offer", "peer": hubID.Address(), "target": reg.Peer, "sdp": sdp, "timestamp": ts, "signature": sig,
-		})
-		if err := conn.Write(ctx, websocket.MessageText, offerBytes); err != nil {
-			return
-		}
-		_, rawAns, err := conn.Read(ctx)
-		if err != nil {
-			return
-		}
-		var ans struct {
-			SDP string `json:"sdp"`
-		}
-		if json.Unmarshal(rawAns, &ans) != nil || ans.SDP == "" {
-			return
-		}
-		if err := hubTr.AcceptAnswer(reg.Peer, ans.SDP); err != nil {
-			return
-		}
-		okBytes, _ := json.Marshal(map[string]any{"type": "ok", "peer": hubID.Address()})
-		_ = conn.Write(ctx, websocket.MessageText, okBytes)
-	}))
-	stop := func() {
-		hubNode.StopMeshSupervisor()
-		hubTr.Close()
-		srv.Close()
+	for _, h := range swarmHolders {
+		h.node.StopMeshSupervisor()
+		h.tr.Close()
 	}
-	t.Cleanup(stop)
-	return srv, stop
+	swarmHolders = nil
+	cancel()
+	hub.Close()
+	sigSrv.Close()
+
+	perfcheck.AssertHeapGrowthBounded(t, heapStart, heapEnd, 48*1024, "Seeder concurrent waves")
+	t.Logf("Seeder Total (incl. swarm failover wave): %d waves x %d peers = %.2f MB in %v (%.2f MB/s) | Heap: %d -> %d KB",
+		waves+1, peersPerWave, float64(totalBytes.Load())/(1024*1024), elapsed, mbps, heapStart.HeapAllocKB, heapEnd.HeapAllocKB)
 }

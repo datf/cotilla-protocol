@@ -96,7 +96,7 @@ func (n *Node) DownloadAttachment(fileID string) error {
 
 	n.fetchNextChunks(fileID)
 	if !alreadyDownloading {
-		go n.monitorDownloadRetries(fileID)
+		n.startBG(func() { n.monitorDownloadRetries(fileID) })
 	}
 	return nil
 }

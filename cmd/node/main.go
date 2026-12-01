@@ -17,6 +17,8 @@ import (
 	"net/http/pprof"
 	"os"
 	"os/signal"
+	"runtime"
+	"sync"
 	"syscall"
 	"time"
 
@@ -26,12 +28,73 @@ import (
 )
 
 type NodeDaemon struct {
-	id        *cot.Identity
-	signaling string
-	node      *cot.Node
-	transport *rtc.PionTransport
-	media     *rtc.CallMediaTransport
-	solicitCh chan struct{}
+	id         *cot.Identity
+	signaling  string
+	node       *cot.Node
+	transport  *rtc.PionTransport
+	media      *rtc.CallMediaTransport
+	solicitCh  chan struct{}
+	mu         sync.Mutex
+	loopCancel context.CancelFunc
+	loopWG     sync.WaitGroup
+	closed     bool
+}
+
+func (d *NodeDaemon) Start(ctx context.Context, supervisorInterval time.Duration) {
+	if supervisorInterval <= 0 {
+		supervisorInterval = 3 * time.Second
+	}
+	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		return
+	}
+	loopCtx, cancel := context.WithCancel(ctx)
+	d.loopCancel = cancel
+	d.loopWG.Add(1)
+	d.mu.Unlock()
+
+	go func() {
+		defer d.loopWG.Done()
+		d.bootstrapLoop(loopCtx)
+	}()
+	d.node.StartMeshSupervisor(loopCtx, supervisorInterval)
+}
+
+func (d *NodeDaemon) Close() {
+	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		return
+	}
+	d.closed = true
+	cancel := d.loopCancel
+	d.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if d.node != nil {
+		d.node.StopMeshSupervisor()
+	}
+	if d.media != nil {
+		d.media.Close()
+	}
+	if d.transport != nil {
+		d.transport.Close()
+	}
+	done := make(chan struct{})
+	go func() {
+		d.loopWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		buf := make([]byte, 64*1024)
+		n := runtime.Stack(buf, true)
+		log.Printf("[NodeDaemon] ERROR: Close() timed out waiting for bootstrapLoop after 3s:\n%s", string(buf[:n]))
+	}
 }
 
 func newNodeDaemon(id *cot.Identity, signalingURL string, stuns []string, roomID string, roomKey cot.RoomKey, hooks cot.Hooks) *NodeDaemon {
@@ -187,11 +250,8 @@ func main() {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	// Connect to signaling
-	go daemon.bootstrapLoop(ctx)
-
-	// Start mesh supervisor
-	node.StartMeshSupervisor(ctx, 3*time.Second)
+	// Start signaling bootstrap loop & mesh supervisor
+	daemon.Start(ctx, 3*time.Second)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
@@ -223,9 +283,8 @@ func main() {
 	<-sigCh
 
 	log.Println("Shutting down node daemon...")
-	node.StopMeshSupervisor()
-	daemon.media.Close()
-	tr.Close()
+	cancel()
+	daemon.Close()
 	_ = server.Shutdown(context.Background())
 }
 

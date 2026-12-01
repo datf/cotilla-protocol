@@ -3,6 +3,7 @@ package cotilla
 import (
 	"encoding/hex"
 	"fmt"
+	mrand "math/rand/v2"
 	"time"
 )
 
@@ -104,7 +105,8 @@ func (n *Node) dialCandidates(candidates []PeerDescriptor) {
 			continue
 		}
 		activeCount++
-		go n.initiateWebRTCOffer(rtc, cand.SignPub, cand.EncPub)
+		targetSign, targetEnc := cand.SignPub, cand.EncPub
+		n.startBG(func() { n.initiateWebRTCOffer(rtc, targetSign, targetEnc) })
 	}
 }
 
@@ -149,21 +151,31 @@ func (n *Node) handleWebRTCSignal(from string, pkt *Packet, sig *WebRTCSignalPay
 	case "offer":
 		// Polite/impolite glare resolution: if we already have an outbound pending offer
 		// to pkt.From and are not yet connected, the lexicographically larger address wins.
+		// Re-transmit our pending local offer so a previously lost offer resolves in 1 RTT.
 		if !n.hasConnectedPeer(pkt.From) {
 			if checker, ok := n.Transport.(interface{ HasActiveOrPending(string) bool }); ok && checker.HasActiveOrPending(pkt.From) {
 				if n.Address() > pkt.From {
+					if provider, ok := n.Transport.(interface{ PendingLocalOffer(string) string }); ok {
+						if localSDP := provider.PendingLocalOffer(pkt.From); localSDP != "" {
+							peerSign, peerEnc := pkt.From, pkt.FromEnc
+							n.startBG(func() {
+								_ = n.sendUnicastPacket(peerSign, peerEnc, PortWebRTCSignal, WebRTCSignalPayload{Kind: "offer", SDP: localSDP})
+							})
+						}
+					}
 					return
 				}
 			}
 		}
-		go func() {
-			ansSDP, err := rtc.AcceptOffer(pkt.From, sig.SDP)
+		peerSign, peerEnc, offerSDP := pkt.From, pkt.FromEnc, sig.SDP
+		n.startBG(func() {
+			ansSDP, err := rtc.AcceptOffer(peerSign, offerSDP)
 			if err != nil {
 				return
 			}
 			reply := WebRTCSignalPayload{Kind: "answer", SDP: ansSDP}
-			_ = n.sendUnicastPacket(pkt.From, pkt.FromEnc, PortWebRTCSignal, reply)
-		}()
+			_ = n.sendUnicastPacket(peerSign, peerEnc, PortWebRTCSignal, reply)
+		})
 	case "answer":
 		_ = rtc.AcceptAnswer(pkt.From, sig.SDP)
 	}
@@ -255,7 +267,7 @@ func (n *Node) stepHyParViewShuffle() {
 	if len(active) == 0 {
 		return
 	}
-	target := active[time.Now().UnixNano()%int64(len(active))]
+	target := active[mrand.IntN(len(active))]
 	sample := n.overlay.SampleDescriptors(n.Cfg.ShuffleFanout, target)
 	hops := n.Cfg.ShuffleTTL - 1
 	if hops < 0 {
@@ -316,7 +328,7 @@ func (n *Node) pickShuffleForwardTarget(excludeFrom, origin string) string {
 	if len(cands) == 0 {
 		return ""
 	}
-	return cands[time.Now().UnixNano()%int64(len(cands))]
+	return cands[mrand.IntN(len(cands))]
 }
 
 func (n *Node) handleGroupDiscover(from string, pkt *Packet, ch *ChannelState, gd *GroupDiscoverPayload) {

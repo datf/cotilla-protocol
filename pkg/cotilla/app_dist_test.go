@@ -8,7 +8,8 @@ import (
 	"time"
 )
 
-func createTestNode(seed string) (*Node, *memoryTransport, error) {
+func createTestNode(t *testing.T, seed string) (*Node, *memoryTransport, error) {
+	t.Helper()
 	id, err := NewIdentityFromSeed([]byte(seed))
 	if err != nil {
 		return nil, nil, err
@@ -24,6 +25,7 @@ func createTestNode(seed string) (*Node, *memoryTransport, error) {
 	}
 
 	node := NewNode(id, "private-genesis-room", roomKey, cfg, tr, Hooks{})
+	t.Cleanup(func() { node.StopMeshSupervisor() })
 	tr.onData = func(from string, data []byte) {
 		node.HandleWire(from, data)
 	}
@@ -58,19 +60,19 @@ func TestAppDistribution_SwarmSeeding4Peers(t *testing.T) {
 	}
 
 	// Unique seeds for all 4 peers
-	seederNode, seederTr, err := createTestNode("seed-seeder-client-000000000000001")
+	seederNode, seederTr, err := createTestNode(t, "seed-seeder-client-000000000000001")
 	if err != nil {
 		t.Fatalf("create seeder failed: %v", err)
 	}
-	peer1Node, peer1Tr, err := createTestNode("seed-peer-one-client-000000000000002")
+	peer1Node, peer1Tr, err := createTestNode(t, "seed-peer-one-client-000000000000002")
 	if err != nil {
 		t.Fatalf("create peer1 failed: %v", err)
 	}
-	peer2Node, peer2Tr, err := createTestNode("seed-peer-two-client-000000000000003")
+	peer2Node, peer2Tr, err := createTestNode(t, "seed-peer-two-client-000000000000003")
 	if err != nil {
 		t.Fatalf("create peer2 failed: %v", err)
 	}
-	peer3Node, peer3Tr, err := createTestNode("seed-peer-three-client-000000000004")
+	peer3Node, peer3Tr, err := createTestNode(t, "seed-peer-three-client-000000000004")
 	if err != nil {
 		t.Fatalf("create peer3 failed: %v", err)
 	}
@@ -206,11 +208,11 @@ func TestAppDistribution_SwarmSeeding4Peers(t *testing.T) {
 
 // TestAppDistribution_Isolation tests that app distribution channels do not accept chat envelopes or epoch evictions.
 func TestAppDistribution_Isolation(t *testing.T) {
-	node1, tr1, err := createTestNode("seed-iso-client-00000000000000001")
+	node1, tr1, err := createTestNode(t, "seed-iso-client-00000000000000001")
 	if err != nil {
 		t.Fatalf("create node1: %v", err)
 	}
-	node2, tr2, err := createTestNode("seed-iso-client-00000000000000002")
+	node2, tr2, err := createTestNode(t, "seed-iso-client-00000000000000002")
 	if err != nil {
 		t.Fatalf("create node2: %v", err)
 	}

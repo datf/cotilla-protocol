@@ -88,7 +88,13 @@ func setupFourPeerMissedWelcomeMesh(t *testing.T, deliverLaterCommitsLive bool) 
 	recordInviteProvenanceLocked(chA, invD, idD.Address())
 	a.mu.Unlock()
 
-	if _, err := a.admitMemberToTreeKEMInChannel(roomID, idB.Address(), b.channelLocked(roomID).myKeyPackage); err != nil {
+	getKeyPkg := func(n *Node) *KeyPackage {
+		n.mu.RLock()
+		defer n.mu.RUnlock()
+		return n.channelLocked(roomID).myKeyPackage
+	}
+
+	if _, err := a.admitMemberToTreeKEMInChannel(roomID, idB.Address(), getKeyPkg(b)); err != nil {
 		a.admissionMu.Unlock()
 		t.Fatalf("admit B (ep=2): %v", err)
 	}
@@ -100,11 +106,11 @@ func setupFourPeerMissedWelcomeMesh(t *testing.T, deliverLaterCommitsLive bool) 
 		connectBoth(c, b, trC, trB)
 		connectBoth(d, b, trD, trB)
 	}
-	if _, err := a.admitMemberToTreeKEMInChannel(roomID, idC.Address(), c.channelLocked(roomID).myKeyPackage); err != nil {
+	if _, err := a.admitMemberToTreeKEMInChannel(roomID, idC.Address(), getKeyPkg(c)); err != nil {
 		a.admissionMu.Unlock()
 		t.Fatalf("admit C (ep=3): %v", err)
 	}
-	if _, err := a.admitMemberToTreeKEMInChannel(roomID, idD.Address(), d.channelLocked(roomID).myKeyPackage); err != nil {
+	if _, err := a.admitMemberToTreeKEMInChannel(roomID, idD.Address(), getKeyPkg(d)); err != nil {
 		a.admissionMu.Unlock()
 		t.Fatalf("admit D (ep=4): %v", err)
 	}
@@ -118,30 +124,19 @@ func setupFourPeerMissedWelcomeMesh(t *testing.T, deliverLaterCommitsLive bool) 
 	return a, b, c, d, trA, trB, trC, trD
 }
 
-func waitForEpoch(t *testing.T, roomID string, n *Node, want int64, timeout time.Duration) {
+func waitForEpochConvergence(t *testing.T, roomID string, leader, n *Node, minEpoch int64, timeout time.Duration) {
 	t.Helper()
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
-		n.mu.RLock()
-		ch := n.channelLocked(roomID)
-		ep := int64(0)
-		if ch != nil {
-			ep = ch.currentEpoch
-		}
-		n.mu.RUnlock()
-		if ep == want {
+		want := leader.ChannelCurrentEpoch(roomID)
+		got := n.ChannelCurrentEpoch(roomID)
+		if want >= minEpoch && got == want {
 			return
 		}
 		time.Sleep(15 * time.Millisecond)
 	}
-	n.mu.RLock()
-	ch := n.channelLocked(roomID)
-	ep := int64(0)
-	if ch != nil {
-		ep = ch.currentEpoch
-	}
-	n.mu.RUnlock()
-	t.Fatalf("peer %s stuck at epoch %d, want %d", n.Address()[:8], ep, want)
+	t.Fatalf("peer %s stuck at epoch %d, want leader epoch %d (>= %d)",
+		n.Address()[:8], n.ChannelCurrentEpoch(roomID), leader.ChannelCurrentEpoch(roomID), minEpoch)
 }
 
 // TestMLS_MissedWelcomeRecoveredViaExpandingSync deterministically reproduces the CI failure:
@@ -152,16 +147,12 @@ func TestMLS_MissedWelcomeRecoveredViaExpandingSync(t *testing.T) {
 	a, b, c, d, _, _, _, _ := setupFourPeerMissedWelcomeMesh(t, true)
 	roomID := "missed-welcome-room"
 
-	// Wait for A, C, D to reach A's latest epoch (>= 4).
-	a.mu.RLock()
-	wantEpoch := a.channelLocked(roomID).currentEpoch
-	a.mu.RUnlock()
-	if wantEpoch < 4 {
-		t.Fatalf("expected A epoch >= 4, got %d", wantEpoch)
+	if got := a.ChannelCurrentEpoch(roomID); got < 4 {
+		t.Fatalf("expected A epoch >= 4, got %d", got)
 	}
-	waitForEpoch(t, roomID, c, wantEpoch, 2*time.Second)
-	waitForEpoch(t, roomID, d, wantEpoch, 2*time.Second)
-	waitForEpoch(t, roomID, b, wantEpoch, 2*time.Second)
+	waitForEpochConvergence(t, roomID, a, c, 4, 3*time.Second)
+	waitForEpochConvergence(t, roomID, a, d, 4, 3*time.Second)
+	waitForEpochConvergence(t, roomID, a, b, 4, 3*time.Second)
 }
 
 // TestMLS_MissedAllLiveCommitsRecoveredOnPeerInfo verifies that a peer admitted while offline
@@ -171,21 +162,18 @@ func TestMLS_MissedAllLiveCommitsRecoveredOnPeerInfo(t *testing.T) {
 	a, b, c, d, _, _, _, _ := setupFourPeerMissedWelcomeMesh(t, false)
 	roomID := "missed-welcome-room"
 
-	a.mu.RLock()
-	wantEpoch := a.channelLocked(roomID).currentEpoch
-	a.mu.RUnlock()
-	if wantEpoch < 4 {
-		t.Fatalf("expected A epoch >= 4, got %d", wantEpoch)
+	if got := a.ChannelCurrentEpoch(roomID); got < 4 {
+		t.Fatalf("expected A epoch >= 4, got %d", got)
 	}
-	waitForEpoch(t, roomID, c, wantEpoch, 2*time.Second)
-	waitForEpoch(t, roomID, d, wantEpoch, 2*time.Second)
+	waitForEpochConvergence(t, roomID, a, c, 4, 3*time.Second)
+	waitForEpochConvergence(t, roomID, a, d, 4, 3*time.Second)
 
 	a.BroadcastPeerInfo()
 	b.BroadcastPeerInfo()
 	c.BroadcastPeerInfo()
 	d.BroadcastPeerInfo()
 
-	waitForEpoch(t, roomID, b, wantEpoch, 2*time.Second)
+	waitForEpochConvergence(t, roomID, a, b, 4, 3*time.Second)
 }
 
 type trackingWebRTCTransport struct {

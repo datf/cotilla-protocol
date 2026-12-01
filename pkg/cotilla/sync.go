@@ -54,7 +54,11 @@ func (n *Node) triggerCatchUpForChannel(channelID string) {
 	ch.syncActive = true
 	ch.syncMutex.Unlock()
 
-	go n.runExpandingSyncLoop(ch)
+	if !n.startBG(func() { n.runExpandingSyncLoop(ch) }) {
+		ch.syncMutex.Lock()
+		ch.syncActive = false
+		ch.syncMutex.Unlock()
+	}
 }
 
 // RequestCatchUpForChannel starts expanding-ring targeted sync (1 -> 2 -> 4 -> 8...) for channelID.
@@ -80,10 +84,14 @@ func (n *Node) RequestCatchUpForChannel(channelID string) error {
 	ch.syncMutex.Unlock()
 
 	if alreadyActive {
-		go func() { _, _ = n.RequestCatchUpNextBatchForChannel(ch.RoomID) }()
+		n.startBG(func() { _, _ = n.RequestCatchUpNextBatchForChannel(ch.RoomID) })
 		return nil
 	}
-	go n.runExpandingSyncLoop(ch)
+	if !n.startBG(func() { n.runExpandingSyncLoop(ch) }) {
+		ch.syncMutex.Lock()
+		ch.syncActive = false
+		ch.syncMutex.Unlock()
+	}
 	return nil
 }
 

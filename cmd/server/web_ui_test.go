@@ -269,7 +269,10 @@ function runScenario(hashValue) {
   ctx.window = ctx;
   ctx.cotilla = {
     createRoom: () => JSON.stringify({ roomID: "room-ephemeral-1", roomKey: "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY" }),
-    init: (seed) => JSON.stringify({ address: "alice-addr-" + seed.slice(0, 6), signPub: "alice-addr-" + seed.slice(0, 6) }),
+    init: (arg) => {
+      const seed = typeof arg === "string" ? arg : ((arg && arg.seed) || "");
+      return JSON.stringify({ address: "alice-addr-" + seed.slice(0, 6), signPub: "alice-addr-" + seed.slice(0, 6) });
+    },
     joinRoom: (roomID) => JSON.stringify({ status: "ok", roomID }),
     leaveRoom: () => JSON.stringify({ status: "left" }),
     createChannelInvite: () => JSON.stringify({
@@ -588,7 +591,10 @@ const ctx = {
   fetch: async (url) => { calls.fetchedWasm.push(url); return {}; },
   WebAssembly: { instantiateStreaming: async () => ({ instance: {} }) },
   cotilla: {
-    init: (seed) => JSON.stringify({ address: "peer-self-" + seed.slice(0, 6), signPub: "peer-self", encPub: "enc-self" }),
+    init: (arg) => {
+      const seed = typeof arg === "string" ? arg : ((arg && arg.seed) || "");
+      return JSON.stringify({ address: "peer-self-" + seed.slice(0, 6), signPub: "peer-self", encPub: "enc-self" });
+    },
     createRoom: () => JSON.stringify({ roomID: "room-lib-1", roomKey: "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY" }),
     joinRoom: (roomID) => JSON.stringify({ status: "ok", roomID }),
     leaveRoom: () => JSON.stringify({ status: "left" }),

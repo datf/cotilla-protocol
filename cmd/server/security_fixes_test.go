@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
+	"github.com/datf/cotilla-protocol/internal/signaling"
 	cot "github.com/datf/cotilla-protocol/pkg/cotilla"
 	"github.com/datf/cotilla-protocol/pkg/cotillartc"
 )
@@ -21,11 +22,11 @@ import (
 // 2. Does NOT relay Cotilla gossip frames to connected peers.
 // 3. Enforces replay window on signaling timestamps.
 func TestSignaling_WSRejectsUnauthenticatedAndGossipMessages(t *testing.T) {
-	hub := newSignalingHub()
-	defer hub.closeAll()
+	hub := signaling.NewHub()
+	defer hub.Close()
 	mux := http.NewServeMux()
-	mux.HandleFunc("/ws", hub.handleWS)
-	mux.HandleFunc("/health", hub.handleHealth)
+	mux.HandleFunc("/ws", hub.HandleWS)
+	mux.HandleFunc("/health", hub.HandleHealth)
 
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
@@ -58,7 +59,7 @@ func TestSignaling_WSRejectsUnauthenticatedAndGossipMessages(t *testing.T) {
 
 	// 1. Send unauthenticated message spoofing an arbitrary victim peer identity
 	victimID, _ := cot.NewIdentity()
-	spoofedMsg := wsSignalingMessage{
+	spoofedMsg := signaling.WSMessage{
 		Type: "register",
 		Peer: victimID.Address(),
 	}
@@ -73,7 +74,7 @@ func TestSignaling_WSRejectsUnauthenticatedAndGossipMessages(t *testing.T) {
 	if err != nil {
 		t.Fatalf("VULNERABILITY: signaling /ws did not reject unauthenticated spoofed message cleanly: %v", err)
 	}
-	var resp wsSignalingMessage
+	var resp signaling.WSMessage
 	if err := json.Unmarshal(respBytes, &resp); err != nil || resp.Type != "error" {
 		t.Fatalf("expected error response for unauthenticated /ws request, got: %s", string(respBytes))
 	}
@@ -96,7 +97,7 @@ func TestSignaling_WSRejectsUnauthenticatedAndGossipMessages(t *testing.T) {
 	if gErr != nil {
 		t.Fatalf("expected error reply for gossip over /ws, got err: %v", gErr)
 	}
-	var gResp wsSignalingMessage
+	var gResp signaling.WSMessage
 	if err := json.Unmarshal(gRespBytes, &gResp); err != nil || gResp.Type != "error" {
 		t.Fatalf("VULNERABILITY: /ws accepted or failed to reject non-negotiation gossip payload: %s", string(gRespBytes))
 	}
@@ -111,7 +112,7 @@ func TestSignaling_WSRejectsUnauthenticatedAndGossipMessages(t *testing.T) {
 	eveID, _ := cot.NewIdentity()
 	expiredTS := time.Now().Add(-10 * time.Minute).UnixMilli()
 	expSig := hex.EncodeToString(eveID.Sign(cot.CanonicalSignalingMsg("register", eveID.Address(), "", "", expiredTS)))
-	expMsg := wsSignalingMessage{
+	expMsg := signaling.WSMessage{
 		Type:      "register",
 		Peer:      eveID.Address(),
 		Timestamp: expiredTS,
@@ -126,7 +127,7 @@ func TestSignaling_WSRejectsUnauthenticatedAndGossipMessages(t *testing.T) {
 	if expErr != nil {
 		t.Fatalf("expected error for expired timestamp, got: %v", expErr)
 	}
-	var expResp wsSignalingMessage
+	var expResp signaling.WSMessage
 	if json.Unmarshal(expRespBytes, &expResp) != nil || expResp.Type != "error" {
 		t.Fatalf("expected error for expired timestamp, got: %s", string(expRespBytes))
 	}
