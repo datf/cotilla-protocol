@@ -11,7 +11,7 @@ import (
 )
 
 const (
-	defaultPendingOfferTTL  = 15 * time.Second
+	defaultPendingOfferTTL  = 6 * time.Second
 	defaultICEGatherTimeout = 5 * time.Second
 )
 
@@ -170,6 +170,25 @@ func (t *PionTransport) HasActiveOrPending(addr string) bool {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return isPeerActiveOrPending(t.conns[addr])
+}
+
+// PendingLocalOffer returns the local SDP offer if addr currently has a pending outbound
+// have-local-offer connection, allowing impolite glare handlers to re-transmit lost offers.
+func (t *PionTransport) PendingLocalOffer(addr string) string {
+	t.mu.Lock()
+	c := t.conns[addr]
+	if !isPeerActiveOrPending(c) || c.open || c.pc.IsUndefined() || c.pc.IsNull() ||
+		c.pc.Get("signalingState").String() != "have-local-offer" {
+		t.mu.Unlock()
+		return ""
+	}
+	pc := c.pc
+	t.mu.Unlock()
+	ld := pc.Get("localDescription")
+	if ld.IsNull() || ld.IsUndefined() {
+		return ""
+	}
+	return ld.Get("sdp").String()
 }
 
 // ClosePeer closes and cleans up an existing connection to addr.
@@ -489,6 +508,9 @@ func (t *PionTransport) CreateOffer(peerAddr string) (string, error) {
 
 	t.mu.Lock()
 	closed := t.closed || t.conns[peerAddr] != c
+	if !closed {
+		c.createdAt = time.Now()
+	}
 	t.mu.Unlock()
 	if closed {
 		return "", fmt.Errorf("cotillartc: peer connection closed during offer creation")
@@ -602,6 +624,9 @@ func (t *PionTransport) AcceptOffer(peerAddr, offerSDP string) (string, error) {
 
 	t.mu.Lock()
 	closed := t.closed || t.conns[peerAddr] != c
+	if !closed {
+		c.createdAt = time.Now()
+	}
 	t.mu.Unlock()
 	if closed {
 		return "", fmt.Errorf("cotillartc: peer connection closed during answer creation")

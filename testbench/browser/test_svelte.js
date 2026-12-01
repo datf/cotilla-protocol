@@ -195,16 +195,48 @@ async function openSeededSveltePage(ctx, url, label, opts = {}) {
   await page.goto(url, { waitUntil: "domcontentloaded" });
 
   // Wait for bootstrap -> seeder download -> Svelte UI mount
-  await page.waitForFunction(
-    () =>
-      window.__COTILLA_BOOTSTRAP__ &&
-      window.__COTILLA_BOOTSTRAP__.manifest &&
-      window.__COTILLA_BOOTSTRAP__.manifest.app_id === "cotilla-svelte" &&
-      window.cotillaApp &&
-      window.cotillaApp.wasmReady === true &&
-      document.getElementById("app") !== null,
-    { timeout: 30000 }
-  );
+  try {
+    await page.waitForFunction(
+      () =>
+        window.__COTILLA_BOOTSTRAP__ &&
+        window.__COTILLA_BOOTSTRAP__.manifest &&
+        window.__COTILLA_BOOTSTRAP__.manifest.app_id === "cotilla-svelte" &&
+        window.cotillaApp &&
+        window.cotillaApp.wasmReady === true &&
+        document.getElementById("app") !== null,
+      { timeout: 30000 }
+    );
+  } catch (err) {
+    const snap = await page
+      .evaluate(() => {
+        let netStatus = null;
+        try {
+          if (window.cotilla && window.cotilla.networkStatus) {
+            netStatus = JSON.parse(window.cotilla.networkStatus());
+          }
+        } catch (e) {
+          netStatus = { err: String(e) };
+        }
+        return {
+          href: window.location?.href,
+          isSecureContext: window.isSecureContext,
+          hasBootstrapObj: !!window.__COTILLA_BOOTSTRAP__,
+          manifestAppId: window.__COTILLA_BOOTSTRAP__?.manifest?.app_id || null,
+          hasCotillaApp: !!window.cotillaApp,
+          wasmReady: window.cotillaApp?.wasmReady ?? null,
+          hasAppRoot: document.getElementById("app") !== null,
+          hasCotillaWasm: !!window.cotilla,
+          hasGatewayConn: window.cotilla?.hasGatewayConn ? window.cotilla.hasGatewayConn() : null,
+          netStatus,
+        };
+      })
+      .catch((e) => ({ evalErr: String(e) }));
+    console.error(`[${label} openSeededSveltePage TIMEOUT] snap=${JSON.stringify(snap)}`);
+    if (obs.consoleLogs.length > 0) {
+      console.error(`[${label} recent consoleLogs]:\n${obs.consoleLogs.slice(-60).join("\n")}`);
+    }
+    throw err;
+  }
 
   // Allow one short tick for any post-shutdown bootstrap DataChannel close handlers to flush
   await new Promise((r) => setTimeout(r, 300));

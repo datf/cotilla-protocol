@@ -359,7 +359,7 @@ func (n *Node) startGroupDiscovery(ch *ChannelState) {
 	tag := fmt.Sprintf("group:%d", ch.ChannelHash)
 	maxTTL := n.Cfg.GroupTTL(ch.Kind)
 	want := n.Cfg.GroupTargetPeers(ch.Kind)
-	n.broadcaster.Start(tag, maxTTL, func(ttl, fanout int) {
+	n.broadcaster.EnsureStarted(tag, maxTTL, func(ttl, fanout int) {
 		n.mu.RLock()
 		key := ch.BootstrapKey
 		roomID := ch.RoomID

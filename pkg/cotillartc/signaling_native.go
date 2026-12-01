@@ -43,14 +43,14 @@ func WithInheritServerICE(inherit bool) DialSignalingOption {
 }
 
 type wsSignalingHandshakeMsg struct {
-	Type       string      `json:"type"`
-	Peer       string      `json:"peer"`
-	Target     string      `json:"target,omitempty"`
-	SDP        string      `json:"sdp,omitempty"`
-	Timestamp  int64       `json:"timestamp,omitempty"`
-	Signature  string      `json:"signature,omitempty"`
-	Error      string      `json:"error,omitempty"`
-	ICEServers []ICEServer `json:"ice_servers,omitempty"`
+	Type       string       `json:"type"`
+	Peer       string       `json:"peer"`
+	Target     string       `json:"target,omitempty"`
+	SDP        string       `json:"sdp,omitempty"`
+	Timestamp  int64        `json:"timestamp,omitempty"`
+	Signature  string       `json:"signature,omitempty"`
+	Error      string       `json:"error,omitempty"`
+	ICEServers *[]ICEServer `json:"ice_servers,omitempty"`
 }
 
 // DialSignalingWS executes an authenticated 1:1 WebRTC DataChannel handshake with the signaling
@@ -124,8 +124,8 @@ func DialSignalingWS(ctx context.Context, wsURL string, id *cot.Identity, tr *Pi
 	if node != nil {
 		node.AddGatewayPeer(serverAddr)
 	}
-	if cfg.inheritServerICE && len(offerMsg.ICEServers) > 0 {
-		tr.SetICEServers(offerMsg.ICEServers)
+	if cfg.inheritServerICE && offerMsg.ICEServers != nil {
+		tr.SetICEServers(*offerMsg.ICEServers)
 	}
 
 	// 3. Accept server offer on Pion transport -> generate answer

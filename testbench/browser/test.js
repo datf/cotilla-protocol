@@ -227,20 +227,30 @@ async function runBrowserE2E() {
     );
     logPass("Bob joined the burner room directly via the URL hash link.");
 
-    // Step 4: WebRTC DataChannel connection
+    // Step 4: WebRTC DataChannel connection & MLS admission
     logStep("4/12", "Waiting for WebRTC DataChannel direct link between Alice and Bob...");
     await Promise.all([
       pageAlice.waitForFunction(
         () => {
           const count = document.getElementById("peer-count");
-          return count && parseInt(count.textContent, 10) >= 1;
+          return (
+            count &&
+            parseInt(count.textContent, 10) >= 1 &&
+            window.cotilla &&
+            Number(window.cotilla.currentEpoch()) >= 2
+          );
         },
         { timeout: 15000 }
       ),
       pageBob.waitForFunction(
         () => {
           const count = document.getElementById("peer-count");
-          return count && parseInt(count.textContent, 10) >= 1;
+          return (
+            count &&
+            parseInt(count.textContent, 10) >= 1 &&
+            window.cotilla &&
+            Number(window.cotilla.currentEpoch()) >= 2
+          );
         },
         { timeout: 15000 }
       ),
@@ -599,11 +609,16 @@ async function runBrowserE2E() {
 
     await pageCharlie.goto(inviteLink, { waitUntil: "networkidle0" });
 
-    // Wait for Charlie to be connected to signaling and direct mesh with Alice & Bob
+    // Wait for Charlie to be connected to signaling, direct mesh with Alice & Bob, and MLS-admitted
     await pageCharlie.waitForFunction(
       () => {
         const count = document.getElementById("peer-count");
-        return count && parseInt(count.textContent, 10) >= 2;
+        return (
+          count &&
+          parseInt(count.textContent, 10) >= 2 &&
+          window.cotilla &&
+          Number(window.cotilla.currentEpoch()) >= 1
+        );
       },
       { timeout: 15000 }
     );
@@ -775,14 +790,36 @@ async function runBrowserE2E() {
 
     // Bob waits for download completion and SHA-256 validation
     console.log("   Waiting for Bob to stream and verify all chunks for 100MB file...");
-    await pageBob.waitForFunction(
-      (fileID) => {
-        const badge = document.getElementById(`badge-${fileID}`);
-        return badge && badge.textContent.includes("SHA-256 Verified");
-      },
-      { timeout: 60000 },
-      largeShareInfo.res.file_id
-    );
+    try {
+      await pageBob.waitForFunction(
+        (fileID) => {
+          const badge = document.getElementById(`badge-${fileID}`);
+          return badge && badge.textContent.includes("SHA-256 Verified");
+        },
+        { timeout: 60000 },
+        largeShareInfo.res.file_id
+      );
+    } catch (dlErr) {
+      const fid = largeShareInfo.res.file_id;
+      const [bobSnap, aliceSnap] = await Promise.all([
+        pageBob
+          .evaluate((id) => ({
+            badge: document.getElementById(`badge-${id}`)?.textContent || null,
+            prog: document.getElementById(`prog-text-${id}`)?.textContent || null,
+            me: window.state?.me?.address || null,
+            peers: window.cotilla ? JSON.parse(window.cotilla.connectedPeers()) : [],
+          }), fid)
+          .catch((e) => ({ err: String(e) })),
+        pageAlice
+          .evaluate(() => ({
+            me: window.state?.me?.address || null,
+            peers: window.cotilla ? JSON.parse(window.cotilla.connectedPeers()) : [],
+          }))
+          .catch((e) => ({ err: String(e) })),
+      ]);
+      console.error(`[Step 12 TIMEOUT] bob=${JSON.stringify(bobSnap)} alice=${JSON.stringify(aliceSnap)}`);
+      throw dlErr;
+    }
 
     // Verify Bob's card now has a valid Save File link
     const bobDownloadSuccess = await pageBob.evaluate((fileID) => {

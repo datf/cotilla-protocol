@@ -109,6 +109,67 @@ func TestExpandingBroadcaster_DoublesTTLAndFanout(t *testing.T) {
 	}
 }
 
+func TestExpandingBroadcasterEnsureStartedDoesNotReset(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.InitialBroadcastTTL = 1
+	cfg.InitialBroadcastFanout = 2
+	cfg.MaxBroadcastTTL = 6
+	cfg.MaxPeers = 12
+	cfg.BroadcastHopTimeout = 15 * time.Millisecond
+
+	b := NewExpandingBroadcaster(cfg)
+	defer b.Stop()
+
+	var mu sync.Mutex
+	var ttls []int
+	reachedMax := make(chan struct{})
+	var closeOnce sync.Once
+
+	emit := func(ttl, fanout int) {
+		mu.Lock()
+		ttls = append(ttls, ttl)
+		mu.Unlock()
+		if ttl == 6 {
+			closeOnce.Do(func() {
+				b.MarkSatisfied("app_manifest:test")
+				close(reachedMax)
+			})
+		}
+	}
+
+	if !b.EnsureStarted("app_manifest:test", 6, emit) {
+		t.Fatal("expected initial EnsureStarted to start a new job")
+	}
+
+	// Repeatedly calling EnsureStarted while expanding must not reset TTL back to 1.
+	for i := 0; i < 4; i++ {
+		time.Sleep(12 * time.Millisecond)
+		if b.EnsureStarted("app_manifest:test", 6, emit) {
+			t.Fatalf("EnsureStarted unexpectedly started a duplicate job on iteration %d", i)
+		}
+	}
+
+	select {
+	case <-reachedMax:
+	case <-time.After(2 * time.Second):
+		mu.Lock()
+		defer mu.Unlock()
+		t.Fatalf("timed out waiting for TTL=6; observed ttls=%v", ttls)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	expected := []int{1, 2, 4, 6}
+	if len(ttls) != len(expected) {
+		t.Fatalf("got ttls=%v, want %v", ttls, expected)
+	}
+	for i := range expected {
+		if ttls[i] != expected[i] {
+			t.Fatalf("attempt %d: got ttl=%d, want %d (all=%v)", i, ttls[i], expected[i], ttls)
+		}
+	}
+}
+
 func TestHyParView_MultiPeerRepairAndGroupQuotas(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.MaxPeers = 8

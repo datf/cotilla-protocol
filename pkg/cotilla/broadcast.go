@@ -62,8 +62,18 @@ func NewExpandingBroadcaster(cfg Config) *ExpandingBroadcaster {
 
 // Start begins (or restarts) an expanding-ring broadcast for tag.
 func (b *ExpandingBroadcaster) Start(tag string, maxTTL int, emit BroadcastEmitFunc) {
+	b.startInternal(tag, maxTTL, emit, true)
+}
+
+// EnsureStarted starts an expanding-ring broadcast for tag only if one is not already active.
+// Returns true if a new broadcast loop was started, or false if one is already running (or stopped).
+func (b *ExpandingBroadcaster) EnsureStarted(tag string, maxTTL int, emit BroadcastEmitFunc) bool {
+	return b.startInternal(tag, maxTTL, emit, false)
+}
+
+func (b *ExpandingBroadcaster) startInternal(tag string, maxTTL int, emit BroadcastEmitFunc, replace bool) bool {
 	if emit == nil || tag == "" {
-		return
+		return false
 	}
 	if maxTTL <= 0 {
 		maxTTL = b.cfg.MaxBroadcastTTL
@@ -73,9 +83,13 @@ func (b *ExpandingBroadcaster) Start(tag string, maxTTL int, emit BroadcastEmitF
 	b.mu.Lock()
 	if b.stopped {
 		b.mu.Unlock()
-		return
+		return false
 	}
 	if prev := b.jobs[tag]; prev != nil {
+		if !replace {
+			b.mu.Unlock()
+			return false
+		}
 		prev.stop()
 	}
 	b.jobs[tag] = job
@@ -86,6 +100,7 @@ func (b *ExpandingBroadcaster) Start(tag string, maxTTL int, emit BroadcastEmitF
 		defer b.wg.Done()
 		b.runLoop(tag, maxTTL, job, emit)
 	}()
+	return true
 }
 
 // MarkSatisfied cancels an in-flight expanding broadcast once a valid reply is received.

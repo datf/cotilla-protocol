@@ -13,7 +13,7 @@ func (n *Node) DiscoverPeers() {
 	if n.Transport == nil {
 		return
 	}
-	n.broadcaster.Start("peer_request", n.Cfg.MaxBroadcastTTL, func(ttl, fanout int) {
+	n.broadcaster.EnsureStarted("peer_request", n.Cfg.MaxBroadcastTTL, func(ttl, fanout int) {
 		req := PeerRequestPayload{
 			WantCount:     n.Cfg.MinActivePeers,
 			KnownPeers:    n.liveNonGatewayPeers(),

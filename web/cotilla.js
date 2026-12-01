@@ -68,7 +68,7 @@
       const hasCustomICE = Array.isArray(config.iceServers) && config.iceServers.length > 0;
       const resolvedICE = Array.isArray(config.iceServers)
         ? config.iceServers
-        : (bootICE && bootICE.length > 0 ? bootICE : DEFAULT_ICE_SERVERS);
+        : (bootICE !== null ? bootICE : DEFAULT_ICE_SERVERS);
 
       this.config = {
         signalingUrl: config.signalingUrl || "",
@@ -827,7 +827,7 @@
           if (wasm.addGatewayPeer) {
             wasm.addGatewayPeer(msg.peer);
           }
-          if (!this._hasCustomIceServers && Array.isArray(msg.ice_servers) && msg.ice_servers.length > 0) {
+          if (!this._hasCustomIceServers && Array.isArray(msg.ice_servers)) {
             this.config.iceServers = msg.ice_servers;
             if (wasm.setICEServers) {
               wasm.setICEServers(JSON.stringify(msg.ice_servers));

@@ -148,7 +148,7 @@ func (n *Node) RequestAppManifest(roomID, appID, channel string, minSeq uint64) 
 	}
 
 	tag := "app_manifest:" + appID
-	n.broadcaster.Start(tag, n.Cfg.PublicGroupTTL, func(ttl, fanout int) {
+	emit := func(ttl, fanout int) {
 		req := AppManifestRequest{
 			RoomID:    roomID,
 			AppID:     appID,
@@ -162,7 +162,12 @@ func (n *Node) RequestAppManifest(roomID, appID, channel string, minSeq uint64) 
 			return
 		}
 		n.broadcastPacketWithFanout(pkt, fanout)
-	})
+	}
+	if !n.broadcaster.EnsureStarted(tag, n.Cfg.PublicGroupTTL, emit) {
+		// An expanding-ring manifest search is already climbing toward PublicGroupTTL;
+		// send a single immediate 1-hop probe to newly connected peers without resetting the ring.
+		emit(n.Cfg.InitialBroadcastTTL, n.Cfg.MaxPeers)
+	}
 }
 
 func (n *Node) handleAppInviteReq(from string, pkt *Packet, req *AppManifestRequest) {

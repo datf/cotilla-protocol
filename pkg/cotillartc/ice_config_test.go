@@ -111,7 +111,7 @@ func TestDialSignalingWS_InheritsServerICEServers(t *testing.T) {
 			SDP:        offerSDP,
 			Timestamp:  now,
 			Signature:  sig,
-			ICEServers: advertised,
+			ICEServers: &advertised,
 		})
 		_ = conn.Write(ctx, websocket.MessageText, out)
 
@@ -145,5 +145,77 @@ func TestDialSignalingWS_InheritsServerICEServers(t *testing.T) {
 	clientTr.mu.Unlock()
 	if len(gotICE) != 2 || gotICE[1].Username != "u1" {
 		t.Fatalf("expected client transport to inherit 2 ICE servers from offer, got %+v", gotICE)
+	}
+}
+
+func TestDialSignalingWS_InheritsEmptyServerICEServers(t *testing.T) {
+	srvID, _ := cot.NewIdentity()
+	srvTr := New(srvID.Address(), nil, nil)
+	defer srvTr.Close()
+
+	emptyICE := []ICEServer{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+		if err != nil {
+			return
+		}
+		defer conn.Close(websocket.StatusNormalClosure, "")
+		ctx := r.Context()
+
+		_, raw, err := conn.Read(ctx)
+		if err != nil {
+			return
+		}
+		var reg wsSignalingHandshakeMsg
+		if err := json.Unmarshal(raw, &reg); err != nil {
+			return
+		}
+		offerSDP, err := srvTr.CreateOffer(reg.Peer)
+		if err != nil {
+			return
+		}
+		now := time.Now().UnixMilli()
+		sig := hex.EncodeToString(srvID.Sign(cot.CanonicalSignalingMsg("offer", srvID.Address(), reg.Peer, offerSDP, now)))
+		out, _ := json.Marshal(wsSignalingHandshakeMsg{
+			Type:       "offer",
+			Peer:       srvID.Address(),
+			Target:     reg.Peer,
+			SDP:        offerSDP,
+			Timestamp:  now,
+			Signature:  sig,
+			ICEServers: &emptyICE,
+		})
+		_ = conn.Write(ctx, websocket.MessageText, out)
+
+		_, ansRaw, err := conn.Read(ctx)
+		if err != nil {
+			return
+		}
+		var ans wsSignalingHandshakeMsg
+		if err := json.Unmarshal(ansRaw, &ans); err == nil {
+			_ = srvTr.AcceptAnswer(reg.Peer, ans.SDP)
+		}
+		okBytes, _ := json.Marshal(wsSignalingHandshakeMsg{Type: "ok", Peer: srvID.Address()})
+		_ = conn.Write(ctx, websocket.MessageText, okBytes)
+	}))
+	defer srv.Close()
+
+	clientID, _ := cot.NewIdentity()
+	clientTr := New(clientID.Address(), DefaultSTUNURLs, nil)
+	defer clientTr.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(srv.URL, "http") + "/ws"
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	if _, err := DialSignalingWS(ctx, wsURL, clientID, clientTr, nil); err != nil {
+		t.Fatalf("DialSignalingWS: %v", err)
+	}
+
+	clientTr.mu.Lock()
+	gotICE := clientTr.config.ICEServers
+	clientTr.mu.Unlock()
+	if len(gotICE) != 0 {
+		t.Fatalf("expected explicit empty ice_servers from offer to clear default STUN servers, got %+v", gotICE)
 	}
 }

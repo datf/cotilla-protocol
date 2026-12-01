@@ -37,14 +37,14 @@ const (
 
 // WSMessage is the JSON wire envelope exchanged strictly during the 1:1 /ws handshake.
 type WSMessage struct {
-	Type       string                 `json:"type"`                  // "register" | "offer" | "answer" | "ok" | "error"
-	Peer       string                 `json:"peer"`                  // sender Ed25519 public address
-	Target     string                 `json:"target,omitempty"`      // target Ed25519 address (for "offer" / "answer")
-	SDP        string                 `json:"sdp,omitempty"`         // bundled WebRTC SDP offer/answer description
-	Timestamp  int64                  `json:"timestamp,omitempty"`   // unix ms for replay protection
-	Signature  string                 `json:"signature,omitempty"`   // Ed25519 hex signature over CanonicalSignalingMsg
-	Error      string                 `json:"error,omitempty"`       // error description
-	ICEServers []cotillartc.ICEServer `json:"ice_servers,omitempty"` // optional STUN/TURN hints advertised on "offer"
+	Type       string                  `json:"type"`                  // "register" | "offer" | "answer" | "ok" | "error"
+	Peer       string                  `json:"peer"`                  // sender Ed25519 public address
+	Target     string                  `json:"target,omitempty"`      // target Ed25519 address (for "offer" / "answer")
+	SDP        string                  `json:"sdp,omitempty"`         // bundled WebRTC SDP offer/answer description
+	Timestamp  int64                   `json:"timestamp,omitempty"`   // unix ms for replay protection
+	Signature  string                  `json:"signature,omitempty"`   // Ed25519 hex signature over CanonicalSignalingMsg
+	Error      string                  `json:"error,omitempty"`       // error description
+	ICEServers *[]cotillartc.ICEServer `json:"ice_servers,omitempty"` // explicit STUN/TURN hints advertised on "offer" (including empty [] when disabled)
 }
 
 func writeWS(ctx context.Context, conn *websocket.Conn, msg WSMessage) error {
@@ -483,6 +483,10 @@ func (h *Hub) HandleWS(w http.ResponseWriter, r *http.Request) {
 	now := time.Now().UnixMilli()
 	canonical := cot.CanonicalSignalingMsg("offer", h.selfAddr, clientAddr, offerSDP, now)
 	sig := hex.EncodeToString(h.id.Sign(canonical))
+	offerICEServers := cotillartc.CloneICEServers(h.iceServers)
+	if offerICEServers == nil {
+		offerICEServers = []cotillartc.ICEServer{}
+	}
 	offerMsg := WSMessage{
 		Type:       "offer",
 		Peer:       h.selfAddr,
@@ -490,7 +494,7 @@ func (h *Hub) HandleWS(w http.ResponseWriter, r *http.Request) {
 		SDP:        offerSDP,
 		Timestamp:  now,
 		Signature:  sig,
-		ICEServers: h.iceServers,
+		ICEServers: &offerICEServers,
 	}
 	if err := writeWS(ctx, conn, offerMsg); err != nil {
 		return
