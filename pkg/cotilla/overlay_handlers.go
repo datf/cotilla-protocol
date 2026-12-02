@@ -10,7 +10,7 @@ import (
 // DiscoverPeers initiates an expanding-ring peer_request broadcast to BroadcastAddr.
 // Starts with InitialBroadcastTTL to InitialBroadcastFanout peers, doubling both every 2*TTL if unanswered.
 func (n *Node) DiscoverPeers() {
-	if n.Transport == nil {
+	if n.Transport == nil || len(n.Transport.Peers()) == 0 {
 		return
 	}
 	n.broadcaster.EnsureStarted("peer_request", n.Cfg.MaxBroadcastTTL, func(ttl, fanout int) {
@@ -149,22 +149,24 @@ func (n *Node) handleWebRTCSignal(from string, pkt *Packet, sig *WebRTCSignalPay
 	}
 	switch sig.Kind {
 	case "offer":
+		// Never tear down an already-open DataChannel on a late or duplicate offer.
+		if n.hasConnectedPeer(pkt.From) {
+			return
+		}
 		// Polite/impolite glare resolution: if we already have an outbound pending offer
 		// to pkt.From and are not yet connected, the lexicographically larger address wins.
-		// Re-transmit our pending local offer so a previously lost offer resolves in 1 RTT.
-		if !n.hasConnectedPeer(pkt.From) {
-			if checker, ok := n.Transport.(interface{ HasActiveOrPending(string) bool }); ok && checker.HasActiveOrPending(pkt.From) {
-				if n.Address() > pkt.From {
-					if provider, ok := n.Transport.(interface{ PendingLocalOffer(string) string }); ok {
-						if localSDP := provider.PendingLocalOffer(pkt.From); localSDP != "" {
-							peerSign, peerEnc := pkt.From, pkt.FromEnc
-							n.startBG(func() {
-								_ = n.sendUnicastPacket(peerSign, peerEnc, PortWebRTCSignal, WebRTCSignalPayload{Kind: "offer", SDP: localSDP})
-							})
-						}
+		// Re-transmit our ready local offer so a previously lost offer resolves in 1 RTT.
+		if checker, ok := n.Transport.(interface{ HasActiveOrPending(string) bool }); ok && checker.HasActiveOrPending(pkt.From) {
+			if n.Address() > pkt.From {
+				if provider, ok := n.Transport.(interface{ PendingLocalOffer(string) string }); ok {
+					if localSDP := provider.PendingLocalOffer(pkt.From); localSDP != "" {
+						peerSign, peerEnc := pkt.From, pkt.FromEnc
+						n.startBG(func() {
+							_ = n.sendUnicastPacket(peerSign, peerEnc, PortWebRTCSignal, WebRTCSignalPayload{Kind: "offer", SDP: localSDP})
+						})
 					}
-					return
 				}
+				return
 			}
 		}
 		peerSign, peerEnc, offerSDP := pkt.From, pkt.FromEnc, sig.SDP

@@ -75,6 +75,7 @@ func (n *Node) joinAppDistLocked(roomID string, key RoomKey, cfg AppBootstrapCon
 	ch.IsAppDist = true
 	ch.appDistValidSigs = cfg.ValidSignatures
 	ch.appDistAppName = cfg.AppName
+	ch.appDistChannel = cfg.SeederGroup.Channel
 	ch.appDistVersion = cfg.Version
 	ch.appDistMinSeq = cfg.MinSeq
 	n.mu.Unlock()
@@ -133,6 +134,9 @@ func (n *Node) RegisterAppBundle(roomID string, key RoomKey, manifest *AppManife
 
 // RequestAppManifest broadcasts an encrypted expanding-ring AppManifestRequest to the public seeder group.
 func (n *Node) RequestAppManifest(roomID, appID, channel string, minSeq uint64) {
+	if len(n.liveNonGatewayPeers()) == 0 {
+		return
+	}
 	if roomID == "" {
 		roomID = DefaultAppDistRoomID
 	}
@@ -167,6 +171,29 @@ func (n *Node) RequestAppManifest(roomID, appID, channel string, minSeq uint64) 
 		// An expanding-ring manifest search is already climbing toward PublicGroupTTL;
 		// send a single immediate 1-hop probe to newly connected peers without resetting the ring.
 		emit(n.Cfg.InitialBroadcastTTL, n.Cfg.MaxPeers)
+	}
+}
+
+func (n *Node) requestPendingAppManifests() {
+	type pendingReq struct {
+		roomID, appID, channel string
+		minSeq                 uint64
+	}
+	n.mu.RLock()
+	var reqs []pendingReq
+	for _, ch := range n.channels {
+		if ch.IsAppDist && len(ch.assembledAttachments) == 0 {
+			reqs = append(reqs, pendingReq{
+				roomID:  ch.RoomID,
+				appID:   ch.appDistAppName,
+				channel: ch.appDistChannel,
+				minSeq:  ch.appDistMinSeq,
+			})
+		}
+	}
+	n.mu.RUnlock()
+	for _, r := range reqs {
+		n.RequestAppManifest(r.roomID, r.appID, r.channel, r.minSeq)
 	}
 }
 

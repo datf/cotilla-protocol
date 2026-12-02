@@ -5,14 +5,10 @@ package cotillartc
 import (
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"syscall/js"
 	"time"
-)
-
-const (
-	defaultPendingOfferTTL  = 6 * time.Second
-	defaultICEGatherTimeout = 5 * time.Second
 )
 
 // PionTransport is a DataChannel-only WebRTC transport running directly in the browser via syscall/js.
@@ -31,18 +27,29 @@ type PionTransport struct {
 }
 
 type peerConn struct {
-	pc        js.Value
-	dc        js.Value
-	open      bool
-	state     string
-	createdAt time.Time
+	pc              js.Value
+	dc              js.Value
+	open            bool
+	offerReady      bool
+	lastRemoteOffer string
+	state           string
+	createdAt       time.Time
+	closedCh        chan struct{}
+	closeOnce       sync.Once
 
 	funcs []js.Func
+}
+
+func (c *peerConn) signalClosed() {
+	if c != nil && c.closedCh != nil {
+		c.closeOnce.Do(func() { close(c.closedCh) })
+	}
 }
 
 func (c *peerConn) close() {
 	c.open = false
 	c.state = "closed"
+	c.signalClosed()
 
 	if !c.dc.IsUndefined() && !c.dc.IsNull() {
 		c.dc.Set("onopen", js.Null())
@@ -177,7 +184,7 @@ func (t *PionTransport) HasActiveOrPending(addr string) bool {
 func (t *PionTransport) PendingLocalOffer(addr string) string {
 	t.mu.Lock()
 	c := t.conns[addr]
-	if !isPeerActiveOrPending(c) || c.open || c.pc.IsUndefined() || c.pc.IsNull() ||
+	if !isPeerActiveOrPending(c) || c.open || !c.offerReady || c.pc.IsUndefined() || c.pc.IsNull() ||
 		c.pc.Get("signalingState").String() != "have-local-offer" {
 		t.mu.Unlock()
 		return ""
@@ -269,6 +276,7 @@ func (t *PionTransport) newPC(addr string) (*peerConn, error) {
 		pc:        pc,
 		createdAt: time.Now(),
 		state:     "new",
+		closedCh:  make(chan struct{}),
 	}
 
 	stateChangeFn := js.FuncOf(func(this js.Value, args []js.Value) any {
@@ -280,14 +288,18 @@ func (t *PionTransport) newPC(addr string) (*peerConn, error) {
 		}
 		c.state = state
 		wasOpen := c.open
-		if state == "failed" || state == "closed" {
+		failedOrClosed := state == "failed" || state == "closed"
+		if failedOrClosed {
 			c.open = false
 			delete(t.conns, addr)
 		}
 		onClose := t.onClose
 		t.mu.Unlock()
 
-		if wasOpen && (state == "failed" || state == "closed") {
+		if failedOrClosed {
+			c.signalClosed()
+		}
+		if wasOpen && failedOrClosed {
 			if onClose != nil {
 				go onClose(addr)
 			}
@@ -316,6 +328,7 @@ func (t *PionTransport) newPC(addr string) (*peerConn, error) {
 				delete(t.conns, addr)
 				onClose := t.onClose
 				t.mu.Unlock()
+				c.signalClosed()
 				if wasOpen && onClose != nil {
 					go onClose(addr)
 				}
@@ -386,6 +399,7 @@ func (t *PionTransport) bindChannel(addr string, c *peerConn, dc js.Value) {
 		onClose := t.onClose
 		t.mu.Unlock()
 
+		c.signalClosed()
 		if wasOpen && onClose != nil {
 			go onClose(addr)
 		}
@@ -435,40 +449,59 @@ func (t *PionTransport) bindChannel(addr string, c *peerConn, dc js.Value) {
 	dc.Set("onmessage", onMsgFn)
 }
 
-// CreateOffer starts a connection to peerAddr and returns the local SDP offer.
-func (t *PionTransport) CreateOffer(peerAddr string) (string, error) {
-	if t.HasActiveOrPending(peerAddr) {
-		return "", fmt.Errorf("cotillartc: peer %s already has active or pending connection", peerAddr)
+func jsCandidateType(cand js.Value) string {
+	if typ := cand.Get("type"); !typ.IsUndefined() && !typ.IsNull() {
+		if s := typ.String(); s != "" {
+			return s
+		}
 	}
-	c, err := t.newPC(peerAddr)
-	if err != nil {
-		return "", err
+	// Fallback for engines where RTCIceCandidate.type is omitted.
+	if raw := cand.Get("candidate"); !raw.IsUndefined() && !raw.IsNull() {
+		line := raw.String()
+		if strings.Contains(line, " typ relay ") {
+			return "relay"
+		}
+		if strings.Contains(line, " typ srflx ") {
+			return "srflx"
+		}
 	}
-	pc := c.pc
+	return ""
+}
 
-	dc := pc.Call("createDataChannel", "cotilla")
-	t.bindChannel(peerAddr, c, dc)
+func gatherLocalDescriptionJS(pc, desc js.Value, stopCh <-chan struct{}, hasTURN bool) error {
+	completeCh := make(chan struct{})
+	var completeOnce sync.Once
+	markComplete := func() { completeOnce.Do(func() { close(completeCh) }) }
 
-	gatherCh := make(chan struct{})
-	var gatherOnce sync.Once
-	signalGather := func() {
-		gatherOnce.Do(func() {
-			close(gatherCh)
-		})
-	}
+	srflxCh := make(chan struct{}, 1)
+	relayCh := make(chan struct{}, 1)
 
 	iceCandidateFn := js.FuncOf(func(this js.Value, args []js.Value) any {
-		if len(args) > 0 {
-			cand := args[0].Get("candidate")
-			if cand.IsNull() || cand.IsUndefined() {
-				signalGather()
+		if len(args) == 0 {
+			return js.Undefined()
+		}
+		cand := args[0].Get("candidate")
+		if cand.IsNull() || cand.IsUndefined() {
+			markComplete()
+			return js.Undefined()
+		}
+		switch jsCandidateType(cand) {
+		case "relay":
+			select {
+			case relayCh <- struct{}{}:
+			default:
+			}
+		case "srflx":
+			select {
+			case srflxCh <- struct{}{}:
+			default:
 			}
 		}
 		return js.Undefined()
 	})
 	iceGatheringFn := js.FuncOf(func(this js.Value, args []js.Value) any {
 		if !pc.IsUndefined() && !pc.IsNull() && pc.Get("iceGatheringState").String() == "complete" {
-			signalGather()
+			markComplete()
 		}
 		return js.Undefined()
 	})
@@ -484,35 +517,54 @@ func (t *PionTransport) CreateOffer(peerAddr string) (string, error) {
 		iceGatheringFn.Release()
 	}()
 
-	offerPromise := pc.Call("createOffer")
-	offer, err := awaitPromise(offerPromise)
+	if _, err := awaitPromise(pc.Call("setLocalDescription", desc)); err != nil {
+		return err
+	}
+	if pc.Get("iceGatheringState").String() == "complete" {
+		return nil
+	}
+
+	waitICEGather(completeCh, srflxCh, relayCh, stopCh, hasTURN, defaultICEGatherTimeout, defaultICEGatherSettle, defaultICEGatherTURNSettle)
+	return nil
+}
+
+// CreateOffer starts a connection to peerAddr and returns the local SDP offer.
+func (t *PionTransport) CreateOffer(peerAddr string) (string, error) {
+	if t.HasActiveOrPending(peerAddr) {
+		return "", fmt.Errorf("cotillartc: peer %s already has active or pending connection", peerAddr)
+	}
+	c, err := t.newPC(peerAddr)
+	if err != nil {
+		return "", err
+	}
+	pc := c.pc
+
+	dc := pc.Call("createDataChannel", "cotilla")
+	t.bindChannel(peerAddr, c, dc)
+
+	offer, err := awaitPromise(pc.Call("createOffer"))
 	if err != nil {
 		t.closePeerIfMatches(peerAddr, c)
 		return "", err
 	}
 
-	setLocalPromise := pc.Call("setLocalDescription", offer)
-	if _, err := awaitPromise(setLocalPromise); err != nil {
+	t.mu.Lock()
+	hasTURN := hasTURNServer(t.iceServers)
+	t.mu.Unlock()
+
+	if err := gatherLocalDescriptionJS(pc, offer, c.closedCh, hasTURN); err != nil {
 		t.closePeerIfMatches(peerAddr, c)
 		return "", err
 	}
 
-	if pc.Get("iceGatheringState").String() == "complete" {
-		signalGather()
-	}
-
-	select {
-	case <-gatherCh:
-	case <-time.After(defaultICEGatherTimeout):
-	}
-
 	t.mu.Lock()
-	closed := t.closed || t.conns[peerAddr] != c
-	if !closed {
+	stillCurrent := !t.closed && t.conns[peerAddr] == c && !c.open && pc.Get("signalingState").String() == "have-local-offer"
+	if stillCurrent {
 		c.createdAt = time.Now()
+		c.offerReady = true
 	}
 	t.mu.Unlock()
-	if closed {
+	if !stillCurrent {
 		return "", fmt.Errorf("cotillartc: peer connection closed during offer creation")
 	}
 
@@ -528,6 +580,7 @@ func (t *PionTransport) CreateOffer(peerAddr string) (string, error) {
 func (t *PionTransport) AcceptOffer(peerAddr, offerSDP string) (string, error) {
 	t.mu.Lock()
 	existing := t.conns[peerAddr]
+	duplicateOffer := isPeerActiveOrPending(existing) && existing.lastRemoteOffer != "" && existing.lastRemoteOffer == offerSDP
 	glareImpolite := isPeerActiveOrPending(existing) &&
 		!existing.pc.IsUndefined() && !existing.pc.IsNull() &&
 		!existing.open &&
@@ -535,6 +588,9 @@ func (t *PionTransport) AcceptOffer(peerAddr, offerSDP string) (string, error) {
 		t.self != "" &&
 		t.self > peerAddr
 	t.mu.Unlock()
+	if duplicateOffer {
+		return "", fmt.Errorf("cotillartc: duplicate offer from %s already accepted", peerAddr)
+	}
 	if glareImpolite {
 		return "", fmt.Errorf("cotillartc: offer glare with %s (keeping local offer)", peerAddr)
 	}
@@ -543,6 +599,9 @@ func (t *PionTransport) AcceptOffer(peerAddr, offerSDP string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	t.mu.Lock()
+	c.lastRemoteOffer = offerSDP
+	t.mu.Unlock()
 	pc := c.pc
 
 	dataChannelFn := js.FuncOf(func(this js.Value, args []js.Value) any {
@@ -555,71 +614,28 @@ func (t *PionTransport) AcceptOffer(peerAddr, offerSDP string) (string, error) {
 	c.funcs = append(c.funcs, dataChannelFn)
 	pc.Set("ondatachannel", dataChannelFn)
 
-	gatherCh := make(chan struct{})
-	var gatherOnce sync.Once
-	signalGather := func() {
-		gatherOnce.Do(func() {
-			close(gatherCh)
-		})
-	}
-
-	iceCandidateFn := js.FuncOf(func(this js.Value, args []js.Value) any {
-		if len(args) > 0 {
-			cand := args[0].Get("candidate")
-			if cand.IsNull() || cand.IsUndefined() {
-				signalGather()
-			}
-		}
-		return js.Undefined()
-	})
-	iceGatheringFn := js.FuncOf(func(this js.Value, args []js.Value) any {
-		if !pc.IsUndefined() && !pc.IsNull() && pc.Get("iceGatheringState").String() == "complete" {
-			signalGather()
-		}
-		return js.Undefined()
-	})
-
-	pc.Set("onicecandidate", iceCandidateFn)
-	pc.Set("onicegatheringstatechange", iceGatheringFn)
-	defer func() {
-		if !pc.IsUndefined() && !pc.IsNull() {
-			pc.Set("onicecandidate", js.Null())
-			pc.Set("onicegatheringstatechange", js.Null())
-		}
-		iceCandidateFn.Release()
-		iceGatheringFn.Release()
-	}()
-
 	remoteDesc := js.Global().Get("Object").New()
 	remoteDesc.Set("type", "offer")
 	remoteDesc.Set("sdp", offerSDP)
 
-	setRemotePromise := pc.Call("setRemoteDescription", remoteDesc)
-	if _, err := awaitPromise(setRemotePromise); err != nil {
+	if _, err := awaitPromise(pc.Call("setRemoteDescription", remoteDesc)); err != nil {
 		t.closePeerIfMatches(peerAddr, c)
 		return "", err
 	}
 
-	answerPromise := pc.Call("createAnswer")
-	answer, err := awaitPromise(answerPromise)
+	answer, err := awaitPromise(pc.Call("createAnswer"))
 	if err != nil {
 		t.closePeerIfMatches(peerAddr, c)
 		return "", err
 	}
 
-	setLocalPromise := pc.Call("setLocalDescription", answer)
-	if _, err := awaitPromise(setLocalPromise); err != nil {
+	t.mu.Lock()
+	hasTURN := hasTURNServer(t.iceServers)
+	t.mu.Unlock()
+
+	if err := gatherLocalDescriptionJS(pc, answer, c.closedCh, hasTURN); err != nil {
 		t.closePeerIfMatches(peerAddr, c)
 		return "", err
-	}
-
-	if pc.Get("iceGatheringState").String() == "complete" {
-		signalGather()
-	}
-
-	select {
-	case <-gatherCh:
-	case <-time.After(defaultICEGatherTimeout):
 	}
 
 	t.mu.Lock()
@@ -653,9 +669,15 @@ func (t *PionTransport) AcceptAnswer(peerAddr, answerSDP string) error {
 	remoteDesc.Set("type", "answer")
 	remoteDesc.Set("sdp", answerSDP)
 
-	promise := c.pc.Call("setRemoteDescription", remoteDesc)
-	_, err := awaitPromise(promise)
-	return err
+	if _, err := awaitPromise(c.pc.Call("setRemoteDescription", remoteDesc)); err != nil {
+		return err
+	}
+	t.mu.Lock()
+	if t.conns[peerAddr] == c {
+		c.createdAt = time.Now()
+	}
+	t.mu.Unlock()
+	return nil
 }
 
 // Send delivers data to one peer over its data channel.

@@ -310,10 +310,24 @@ func (n *Node) selectForwardTargets(excludeFrom string, pkt *Packet, fanout int)
 			nonGW = append(nonGW, p)
 		}
 	}
-	candidates := nonGW
-	if pkt.ChannelHash == 0 {
-		candidates = append(candidates, gw...)
+	if pkt.ChannelHash != 0 {
+		var chPeers, otherPeers []string
+		for _, p := range nonGW {
+			if n.overlay.IsChannelPeer(p, pkt.ChannelHash) {
+				chPeers = append(chPeers, p)
+			} else {
+				otherPeers = append(otherPeers, p)
+			}
+		}
+		mrand.Shuffle(len(chPeers), func(i, j int) { chPeers[i], chPeers[j] = chPeers[j], chPeers[i] })
+		mrand.Shuffle(len(otherPeers), func(i, j int) { otherPeers[i], otherPeers[j] = otherPeers[j], otherPeers[i] })
+		candidates := append(chPeers, otherPeers...)
+		if fanout > 0 && len(candidates) > fanout {
+			candidates = candidates[:fanout]
+		}
+		return candidates
 	}
+	candidates := append(nonGW, gw...)
 	mrand.Shuffle(len(candidates), func(i, j int) { candidates[i], candidates[j] = candidates[j], candidates[i] })
 	if fanout > 0 && len(candidates) > fanout {
 		candidates = candidates[:fanout]

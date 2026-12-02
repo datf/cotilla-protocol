@@ -1,6 +1,109 @@
 package cotillartc
 
-import "strings"
+import (
+	"strings"
+	"time"
+)
+
+const (
+	// defaultPendingOfferTTL bounds how long an un-opened PeerConnection blocks
+	// re-dialing. Must comfortably exceed 2*defaultICEGatherTimeout + ICE/DTLS setup.
+	defaultPendingOfferTTL = 15 * time.Second
+
+	// defaultICEGatherTimeout is the hard upper bound when no srflx/relay candidate
+	// arrives at all (e.g., offline LAN with unreachable STUN servers).
+	defaultICEGatherTimeout = 5 * time.Second
+
+	// defaultICEGatherSettle is the brief window after the first srflx/relay candidate
+	// to collect fast sibling candidates (e.g., working IPv6 alongside IPv4) without
+	// stalling on a dead address family or unreachable secondary STUN server.
+	defaultICEGatherSettle = 300 * time.Millisecond
+
+	// defaultICEGatherTURNSettle extends the settle window when TURN servers are
+	// configured so relay allocation can complete after STUN srflx arrives.
+	defaultICEGatherTURNSettle = 1 * time.Second
+)
+
+// hasTURNServer reports whether any configured ICE server includes a turn:/turns: URL.
+func hasTURNServer(servers []ICEServer) bool {
+	for _, s := range servers {
+		for _, u := range s.URLs {
+			lower := strings.ToLower(strings.TrimSpace(u))
+			if strings.HasPrefix(lower, "turn:") || strings.HasPrefix(lower, "turns:") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// waitICEGather waits until ICE gathering completes, settles briefly after a usable
+// srflx/relay candidate arrives, aborts immediately if stopCh closes, or hits hardTimeout.
+func waitICEGather(
+	completeCh, srflxCh, relayCh, stopCh <-chan struct{},
+	hasTURN bool,
+	hardTimeout, settle, turnSettle time.Duration,
+) {
+	if hardTimeout <= 0 {
+		hardTimeout = defaultICEGatherTimeout
+	}
+	if settle <= 0 {
+		settle = defaultICEGatherSettle
+	}
+	if turnSettle <= 0 {
+		turnSettle = defaultICEGatherTURNSettle
+	}
+
+	hardTimer := time.NewTimer(hardTimeout)
+	defer hardTimer.Stop()
+
+	var settleTimer *time.Timer
+	var settleC <-chan time.Time
+	armSettle := func(d time.Duration) {
+		if settleTimer == nil {
+			settleTimer = time.NewTimer(d)
+			settleC = settleTimer.C
+			return
+		}
+		if !settleTimer.Stop() {
+			select {
+			case <-settleTimer.C:
+			default:
+			}
+		}
+		settleTimer.Reset(d)
+	}
+	defer func() {
+		if settleTimer != nil {
+			settleTimer.Stop()
+		}
+	}()
+
+	for {
+		select {
+		case <-completeCh:
+			return
+		case <-stopCh:
+			return
+		case <-hardTimer.C:
+			return
+		case <-settleC:
+			return
+		case <-relayCh:
+			armSettle(settle)
+			relayCh = nil
+		case <-srflxCh:
+			if settleTimer == nil {
+				if hasTURN {
+					armSettle(turnSettle)
+				} else {
+					armSettle(settle)
+				}
+			}
+			srflxCh = nil
+		}
+	}
+}
 
 // DefaultSTUNURLs are public STUN servers used for NAT traversal when no custom
 // ICE servers are configured and STUN has not been explicitly disabled.
