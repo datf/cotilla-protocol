@@ -30,11 +30,6 @@ type PionTransport struct {
 	overlayPlatform
 }
 
-const (
-	defaultPendingOfferTTL  = 6 * time.Second
-	defaultICEGatherTimeout = 5 * time.Second
-)
-
 // TransportOptions configures ICE servers, single-port UDP multiplexing, and public IP hints.
 type TransportOptions struct {
 	ICEServers []ICEServer
@@ -63,11 +58,21 @@ func toWebRTCICEServers(servers []ICEServer) []webrtc.ICEServer {
 }
 
 type peerConn struct {
-	pc        *webrtc.PeerConnection
-	dc        *webrtc.DataChannel
-	open      bool
-	state     webrtc.PeerConnectionState
-	createdAt time.Time
+	pc              *webrtc.PeerConnection
+	dc              *webrtc.DataChannel
+	open            bool
+	offerReady      bool
+	lastRemoteOffer string
+	state           webrtc.PeerConnectionState
+	createdAt       time.Time
+	closedCh        chan struct{}
+	closeOnce       sync.Once
+}
+
+func (c *peerConn) signalClosed() {
+	if c != nil {
+		c.closeOnce.Do(func() { close(c.closedCh) })
+	}
 }
 
 // New creates a DataChannel-only WebRTC overlay transport for the local address `self`.
@@ -152,7 +157,7 @@ func (t *PionTransport) HasActiveOrPending(addr string) bool {
 func (t *PionTransport) PendingLocalOffer(addr string) string {
 	t.mu.Lock()
 	c := t.conns[addr]
-	if !isPeerActiveOrPending(c) || c.open || c.pc == nil || c.pc.SignalingState() != webrtc.SignalingStateHaveLocalOffer {
+	if !isPeerActiveOrPending(c) || c.open || !c.offerReady || c.pc == nil || c.pc.SignalingState() != webrtc.SignalingStateHaveLocalOffer {
 		t.mu.Unlock()
 		return ""
 	}
@@ -181,6 +186,7 @@ func (t *PionTransport) closePeerIfMatches(addr string, target *peerConn) {
 	pc := target.pc
 	target.open = false
 	t.mu.Unlock()
+	target.signalClosed()
 
 	if dc != nil {
 		_ = dc.Close()
@@ -204,6 +210,7 @@ func (t *PionTransport) closePeerInternal(addr string, notifyClose bool) {
 	}
 	onClose := t.onClose
 	t.mu.Unlock()
+	c.signalClosed()
 
 	if dc != nil {
 		_ = dc.Close()
@@ -240,7 +247,7 @@ func (t *PionTransport) newPC(addr string, replaceExisting bool) (*peerConn, err
 		return nil, err
 	}
 
-	c := &peerConn{pc: pc, createdAt: time.Now()}
+	c := &peerConn{pc: pc, createdAt: time.Now(), closedCh: make(chan struct{})}
 	t.mu.Lock()
 	if t.closed {
 		t.mu.Unlock()
@@ -256,6 +263,7 @@ func (t *PionTransport) newPC(addr string, replaceExisting bool) (*peerConn, err
 	t.conns[addr] = c
 	t.mu.Unlock()
 	if prev != nil {
+		prev.signalClosed()
 		if prev.dc != nil {
 			_ = prev.dc.Close()
 		}
@@ -284,6 +292,7 @@ func (t *PionTransport) newPC(addr string, replaceExisting bool) (*peerConn, err
 		t.mu.Unlock()
 
 		if shouldClosePC {
+			c.signalClosed()
 			go func(p *webrtc.PeerConnection) { _ = p.Close() }(pc)
 		}
 		if wasOpen && (state == webrtc.PeerConnectionStateFailed || state == webrtc.PeerConnectionStateClosed) {
@@ -333,6 +342,7 @@ func (t *PionTransport) bindChannel(addr string, c *peerConn, dc *webrtc.DataCha
 		c.open = false
 		onClose := t.onClose
 		t.mu.Unlock()
+		c.signalClosed()
 		go func(p *webrtc.PeerConnection) { _ = p.Close() }(c.pc)
 		if wasOpen && onClose != nil {
 			go onClose(addr)
@@ -370,19 +380,18 @@ func (t *PionTransport) CreateOffer(peerAddr string) (string, error) {
 		t.closePeerIfMatches(peerAddr, c)
 		return "", err
 	}
-	gather := webrtc.GatheringCompletePromise(c.pc)
-	if err := c.pc.SetLocalDescription(offer); err != nil {
+	t.mu.Lock()
+	hasTURN := hasWebRTCTURNServer(t.config.ICEServers)
+	t.mu.Unlock()
+	if err := gatherLocalDescription(c.pc, offer, c.closedCh, hasTURN, defaultICEGatherTimeout); err != nil {
 		t.closePeerIfMatches(peerAddr, c)
 		return "", err
 	}
-	select {
-	case <-gather:
-	case <-time.After(defaultICEGatherTimeout):
-	}
 	t.mu.Lock()
-	stillCurrent := !t.closed && t.conns[peerAddr] == c
+	stillCurrent := !t.closed && t.conns[peerAddr] == c && !c.open && c.pc.SignalingState() == webrtc.SignalingStateHaveLocalOffer
 	if stillCurrent {
 		c.createdAt = time.Now()
+		c.offerReady = true
 	}
 	t.mu.Unlock()
 	if !stillCurrent {
@@ -400,6 +409,7 @@ func (t *PionTransport) CreateOffer(peerAddr string) (string, error) {
 func (t *PionTransport) AcceptOffer(peerAddr, offerSDP string) (string, error) {
 	t.mu.Lock()
 	existing := t.conns[peerAddr]
+	duplicateOffer := isPeerActiveOrPending(existing) && existing.lastRemoteOffer != "" && existing.lastRemoteOffer == offerSDP
 	glareImpolite := isPeerActiveOrPending(existing) &&
 		existing.pc != nil &&
 		!existing.open &&
@@ -407,6 +417,9 @@ func (t *PionTransport) AcceptOffer(peerAddr, offerSDP string) (string, error) {
 		t.self != "" &&
 		t.self > peerAddr
 	t.mu.Unlock()
+	if duplicateOffer {
+		return "", fmt.Errorf("cotillartc: duplicate offer from %s already accepted", peerAddr)
+	}
 	if glareImpolite {
 		return "", fmt.Errorf("cotillartc: offer glare with %s (keeping local offer)", peerAddr)
 	}
@@ -415,6 +428,9 @@ func (t *PionTransport) AcceptOffer(peerAddr, offerSDP string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	t.mu.Lock()
+	c.lastRemoteOffer = offerSDP
+	t.mu.Unlock()
 	c.pc.OnDataChannel(func(dc *webrtc.DataChannel) {
 		t.bindChannel(peerAddr, c, dc)
 	})
@@ -430,14 +446,12 @@ func (t *PionTransport) AcceptOffer(peerAddr, offerSDP string) (string, error) {
 		t.closePeerIfMatches(peerAddr, c)
 		return "", err
 	}
-	gather := webrtc.GatheringCompletePromise(c.pc)
-	if err := c.pc.SetLocalDescription(answer); err != nil {
+	t.mu.Lock()
+	hasTURN := hasWebRTCTURNServer(t.config.ICEServers)
+	t.mu.Unlock()
+	if err := gatherLocalDescription(c.pc, answer, c.closedCh, hasTURN, defaultICEGatherTimeout); err != nil {
 		t.closePeerIfMatches(peerAddr, c)
 		return "", err
-	}
-	select {
-	case <-gather:
-	case <-time.After(defaultICEGatherTimeout):
 	}
 	t.mu.Lock()
 	stillCurrent := !t.closed && t.conns[peerAddr] == c
@@ -464,9 +478,17 @@ func (t *PionTransport) AcceptAnswer(peerAddr, answerSDP string) error {
 	if c == nil || c.pc == nil {
 		return fmt.Errorf("cotillartc: no pending offer for %s", peerAddr)
 	}
-	return c.pc.SetRemoteDescription(webrtc.SessionDescription{
+	if err := c.pc.SetRemoteDescription(webrtc.SessionDescription{
 		Type: webrtc.SDPTypeAnswer, SDP: answerSDP,
-	})
+	}); err != nil {
+		return err
+	}
+	t.mu.Lock()
+	if t.conns[peerAddr] == c {
+		c.createdAt = time.Now()
+	}
+	t.mu.Unlock()
+	return nil
 }
 
 // Send delivers data to one peer over its data channel.
@@ -535,6 +557,7 @@ func (t *PionTransport) Close() {
 	t.mu.Unlock()
 
 	for _, c := range conns {
+		c.signalClosed()
 		if c.dc != nil {
 			_ = c.dc.Close()
 		}

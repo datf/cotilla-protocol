@@ -402,14 +402,12 @@ func (t *CallMediaTransport) CreateOffer(scopeID, peerAddr string) (string, erro
 		t.closePeerIfMatches(scopeID, peerAddr, c)
 		return "", err
 	}
-	gather := webrtc.GatheringCompletePromise(c.pc)
-	if err := c.pc.SetLocalDescription(offer); err != nil {
+	t.mu.Lock()
+	hasTURN := hasWebRTCTURNServer(t.config.ICEServers)
+	t.mu.Unlock()
+	if err := gatherLocalDescription(c.pc, offer, c.stopCh, hasTURN, 2*time.Second); err != nil {
 		t.closePeerIfMatches(scopeID, peerAddr, c)
 		return "", err
-	}
-	select {
-	case <-gather:
-	case <-time.After(2 * time.Second):
 	}
 	if t.isPeerClosed(scopeID, peerAddr, c) {
 		t.closePeerIfMatches(scopeID, peerAddr, c)
@@ -447,14 +445,12 @@ func (t *CallMediaTransport) AcceptOffer(scopeID, peerAddr, offerSDP string) (st
 		t.closePeerIfMatches(scopeID, peerAddr, c)
 		return "", err
 	}
-	gather := webrtc.GatheringCompletePromise(c.pc)
-	if err := c.pc.SetLocalDescription(answer); err != nil {
+	t.mu.Lock()
+	hasTURN := hasWebRTCTURNServer(t.config.ICEServers)
+	t.mu.Unlock()
+	if err := gatherLocalDescription(c.pc, answer, c.stopCh, hasTURN, 2*time.Second); err != nil {
 		t.closePeerIfMatches(scopeID, peerAddr, c)
 		return "", err
-	}
-	select {
-	case <-gather:
-	case <-time.After(2 * time.Second):
 	}
 	if t.isPeerClosed(scopeID, peerAddr, c) {
 		t.closePeerIfMatches(scopeID, peerAddr, c)

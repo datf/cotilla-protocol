@@ -210,6 +210,17 @@ func (v *OverlayView) PassivePeers() []PeerDescriptor {
 	return out
 }
 
+// IsChannelPeer reports whether signPub is an active non-gateway peer participating in chHash.
+func (v *OverlayView) IsChannelPeer(signPub string, chHash uint32) bool {
+	if chHash == 0 {
+		return false
+	}
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+	ap, ok := v.active[signPub]
+	return ok && !ap.IsGateway && ap.ChannelHashes[chHash]
+}
+
 // ChannelPeerCount returns the number of active peers participating in chHash.
 func (v *OverlayView) ChannelPeerCount(chHash uint32) int {
 	v.mu.RLock()

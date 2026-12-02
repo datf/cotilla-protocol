@@ -230,6 +230,7 @@ func (n *Node) AddPeer(addr string) {
 		}
 		go n.syncOffersToPeer(addr)
 		go n.syncCallPresenceToPeer(addr)
+		n.startBG(n.requestPendingAppManifests)
 	}
 }
 
@@ -356,6 +357,9 @@ func (n *Node) joinTypedChannel(roomID string, key RoomKey, kind ChannelKind, in
 }
 
 func (n *Node) startGroupDiscovery(ch *ChannelState) {
+	if len(n.liveNonGatewayPeers()) == 0 {
+		return
+	}
 	tag := fmt.Sprintf("group:%d", ch.ChannelHash)
 	maxTTL := n.Cfg.GroupTTL(ch.Kind)
 	want := n.Cfg.GroupTargetPeers(ch.Kind)

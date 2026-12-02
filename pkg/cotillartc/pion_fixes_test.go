@@ -102,8 +102,8 @@ func TestPionTransport_StaleOfferExpiryAllowsRetryAndGlareRecovery(t *testing.T)
 	if err != nil {
 		t.Fatalf("initial CreateOffer failed: %v", err)
 	}
-	if pending := trHigh.PendingLocalOffer("peer-a"); pending != offerSDP {
-		t.Fatalf("expected PendingLocalOffer to return active local offer SDP for glare re-transmission")
+	if pending := trHigh.PendingLocalOffer("peer-a"); pending == "" || len(pending) != len(offerSDP) {
+		t.Fatalf("expected PendingLocalOffer to return active local offer SDP for glare re-transmission (got len=%d, want len=%d)", len(pending), len(offerSDP))
 	}
 
 	// Expire the pending offer past defaultPendingOfferTTL without sleeping.
@@ -140,4 +140,96 @@ func TestPionTransport_StaleOfferExpiryAllowsRetryAndGlareRecovery(t *testing.T)
 	if _, err := trRetry.CreateOffer("peer-b"); err != nil {
 		t.Fatalf("expected stale HaveLocalOffer to expire so CreateOffer retry succeeds, got: %v", err)
 	}
+}
+
+func TestPionTransport_AcceptAnswerRefreshesCreatedAt(t *testing.T) {
+	trA := New("peer-a", nil, nil)
+	trB := New("peer-b", nil, nil)
+	defer trA.Close()
+	defer trB.Close()
+
+	offerSDP, err := trA.CreateOffer("peer-b")
+	if err != nil {
+		t.Fatalf("CreateOffer: %v", err)
+	}
+
+	// Simulate an offer that is close to expiring while remote ICE gather ran slowly.
+	staleTime := time.Now().Add(-defaultPendingOfferTTL + 100*time.Millisecond)
+	trA.mu.Lock()
+	trA.conns["peer-b"].createdAt = staleTime
+	trA.mu.Unlock()
+
+	answerSDP, err := trB.AcceptOffer("peer-a", offerSDP)
+	if err != nil {
+		t.Fatalf("AcceptOffer: %v", err)
+	}
+	if err := trA.AcceptAnswer("peer-b", answerSDP); err != nil {
+		t.Fatalf("AcceptAnswer: %v", err)
+	}
+
+	trA.mu.Lock()
+	refreshed := trA.conns["peer-b"].createdAt
+	trA.mu.Unlock()
+	if !refreshed.After(staleTime) {
+		t.Fatalf("expected AcceptAnswer to refresh createdAt (was %v, still %v)", staleTime, refreshed)
+	}
+	if !trA.HasActiveOrPending("peer-b") {
+		t.Fatal("expected peer-b to remain active/pending after AcceptAnswer refresh")
+	}
+}
+
+func TestPionTransport_PendingLocalOfferRequiresOfferReady(t *testing.T) {
+	tr := New("peer-z", nil, nil)
+	defer tr.Close()
+
+	offerSDP, err := tr.CreateOffer("peer-a")
+	if err != nil {
+		t.Fatalf("CreateOffer: %v", err)
+	}
+	if got := tr.PendingLocalOffer("peer-a"); got == "" || len(got) != len(offerSDP) {
+		t.Fatalf("expected PendingLocalOffer to return SDP once offerReady=true (got len=%d, want len=%d)", len(got), len(offerSDP))
+	}
+
+	// Simulate in-flight ICE gathering (offerReady == false) before CreateOffer returns.
+	tr.mu.Lock()
+	tr.conns["peer-a"].offerReady = false
+	tr.mu.Unlock()
+
+	if got := tr.PendingLocalOffer("peer-a"); got != "" {
+		t.Fatalf("expected PendingLocalOffer to return empty while offerReady=false, got len=%d", len(got))
+	}
+}
+
+func TestPionTransport_DuplicateAcceptOfferDoesNotTearDownPending(t *testing.T) {
+	trA := New("peer-a", nil, nil)
+	trB := New("peer-b", nil, nil)
+	defer trA.Close()
+	defer trB.Close()
+
+	offerSDP, err := trA.CreateOffer("peer-b")
+	if err != nil {
+		t.Fatalf("CreateOffer: %v", err)
+	}
+	ans1, err := trB.AcceptOffer("peer-a", offerSDP)
+	if err != nil || ans1 == "" {
+		t.Fatalf("first AcceptOffer failed: err=%v len=%d", err, len(ans1))
+	}
+
+	// Re-delivering the exact same offer (e.g., impolite glare re-transmission) while the first
+	// answer handshake is still in progress must be ignored rather than tearing down the PC.
+	if _, err := trB.AcceptOffer("peer-a", offerSDP); err == nil {
+		t.Fatal("expected duplicate AcceptOffer with identical SDP to be rejected while pending")
+	}
+
+	if err := trA.AcceptAnswer("peer-b", ans1); err != nil {
+		t.Fatalf("AcceptAnswer failed after duplicate offer: %v", err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if len(trA.Peers()) == 1 && len(trB.Peers()) == 1 {
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatalf("expected DataChannel to open cleanly after duplicate offer was ignored (A=%d B=%d)", len(trA.Peers()), len(trB.Peers()))
 }

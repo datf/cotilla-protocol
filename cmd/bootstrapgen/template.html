@@ -95,6 +95,27 @@
       let wasmBytes = null;
       let wasmModule = null;
       let pollInterval = null;
+      let reconnectTimer = null;
+
+      function clearReconnectTimer() {
+        if (reconnectTimer) {
+          clearTimeout(reconnectTimer);
+          reconnectTimer = null;
+        }
+      }
+
+      function scheduleSignalingReconnect(delayMs) {
+        if (downloadedBundle || ws || reconnectTimer) return;
+        reconnectTimer = setTimeout(() => {
+          reconnectTimer = null;
+          if (downloadedBundle || ws) return;
+          if (window.cotilla && window.cotilla.hasGatewayConn && window.cotilla.hasGatewayConn()) {
+            if (window.cotilla.queryPeers) window.cotilla.queryPeers();
+            return;
+          }
+          connectSignaling();
+        }, delayMs);
+      }
 
       async function bootstrap() {
         console.debug("[bootstrap] initializing WebAssembly core...");
@@ -156,6 +177,7 @@
         window.cotilla.setOnOpen((addr) => {
           console.debug("[bootstrap] WebRTC peer open:", addr);
           if (window.cotilla.isGatewayPeer && window.cotilla.isGatewayPeer(addr)) {
+            clearReconnectTimer();
             console.debug("[bootstrap] gateway peer open, querying peers:", addr);
             if (window.cotilla.addGatewayPeer) window.cotilla.addGatewayPeer(addr);
             if (window.cotilla.addPeer) window.cotilla.addPeer(addr);
@@ -173,9 +195,12 @@
         if (window.cotilla.setOnPeerLeft) {
           window.cotilla.setOnPeerLeft((addr) => {
             console.debug("[bootstrap] peer left:", addr);
-            if (!downloadedBundle && !ws) {
-              setTimeout(connectSignaling, 2000);
+            if (downloadedBundle) return;
+            if (window.cotilla && window.cotilla.hasGatewayConn && window.cotilla.hasGatewayConn()) {
+              if (window.cotilla.queryPeers) window.cotilla.queryPeers();
+              return;
             }
+            scheduleSignalingReconnect(2000);
           });
         }
 
@@ -186,6 +211,7 @@
             clearInterval(pollInterval);
             pollInterval = null;
           }
+          clearReconnectTimer();
 
           console.debug("[bootstrap] validating publisher signature & digest...");
           const verifyRes = JSON.parse(window.cotilla.verifyAppBundle(
@@ -248,6 +274,7 @@
 
       function connectSignaling() {
         if (downloadedBundle) return;
+        clearReconnectTimer();
 
         const signalingProtocol = window.location.protocol === "https:" ? "wss:" : "ws:";
         const signalingUrl = `${signalingProtocol}//${window.location.host}/ws`;
@@ -318,6 +345,7 @@
             wsIntentionalClose = true;
             try { ws.close(); } catch {}
             ws = null;
+            scheduleSignalingReconnect(8000);
             return;
           }
         };
@@ -331,7 +359,7 @@
           ws = null;
           if (!intentional && !downloadedBundle) {
             console.debug("[bootstrap] signaling closed, retrying in 2s...");
-            setTimeout(connectSignaling, 2000);
+            scheduleSignalingReconnect(2000);
           }
         };
       }

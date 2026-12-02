@@ -150,6 +150,7 @@ type ChannelState struct {
 	IsAppDist        bool
 	appDistValidSigs []string
 	appDistAppName   string
+	appDistChannel   string
 	appDistVersion   string
 	appDistMinSeq    uint64
 	appManifests     map[string]*AppManifest
