@@ -320,8 +320,25 @@ func waitForAllChannelPeers(t *testing.T, roomID string, peers []*turnoverPeer, 
 	}
 	var diag []string
 	for _, p := range peers {
-		diag = append(diag, fmt.Sprintf("%s(ep=%d nonGW=%d trPeers=%d active=%d)",
-			p.name, p.node.CurrentEpoch(), p.nonGatewayPeerCount(), len(p.tr.Peers()), len(p.node.Peers())))
+		var missing []string
+		for _, other := range peers {
+			if other == p {
+				continue
+			}
+			found := false
+			for _, live := range p.tr.Peers() {
+				if live == other.id.Address() {
+					found = true
+					break
+				}
+			}
+			if !found {
+				missing = append(missing, fmt.Sprintf("%s(hap=%v,plo=%v)",
+					other.name, p.tr.HasActiveOrPending(other.id.Address()), p.tr.PendingLocalOffer(other.id.Address()) != ""))
+			}
+		}
+		diag = append(diag, fmt.Sprintf("%s(ep=%d nonGW=%d trPeers=%d active=%d missing=%v)",
+			p.name, p.node.CurrentEpoch(), p.nonGatewayPeerCount(), len(p.tr.Peers()), len(p.node.Peers()), missing))
 	}
 	t.Fatalf("timed out after %v waiting for all %d peers in %s to reach equal maxEpoch>0 and >=%d direct peers: %s",
 		timeout, len(peers), roomID, minDirect, strings.Join(diag, ", "))

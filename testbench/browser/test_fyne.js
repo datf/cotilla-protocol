@@ -147,7 +147,13 @@ function attachStrictObservers(page, label) {
   page.on("console", (msg) => {
     if (msg.type() === "error") {
       const text = msg.text();
-      if (text.includes("ERR_NAME_NOT_RESOLVED") || messageContainsAllowedHostURL(text, "fonts.googleapis.com")) return;
+      if (
+        text.includes("ERR_NAME_NOT_RESOLVED") ||
+        text.includes("ERR_NETWORK_CHANGED") ||
+        messageContainsAllowedHostURL(text, "fonts.googleapis.com")
+      ) {
+        return;
+      }
       console.error(`[${label} ConsoleError] ${text}`);
       state.consoleErrors.push(text);
     }

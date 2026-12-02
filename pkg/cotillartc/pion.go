@@ -224,11 +224,15 @@ func (t *PionTransport) closePeerInternal(addr string, notifyClose bool) {
 	}
 }
 
-func (t *PionTransport) newPC(addr string, replaceExisting bool) (*peerConn, error) {
+func (t *PionTransport) newPC(addr string, replaceExisting bool, remoteOffer string) (*peerConn, error) {
 	t.mu.Lock()
 	if t.closed {
 		t.mu.Unlock()
 		return nil, fmt.Errorf("cotillartc: transport closed")
+	}
+	if remoteOffer != "" && isPeerActiveOrPending(t.conns[addr]) && t.conns[addr].lastRemoteOffer == remoteOffer {
+		t.mu.Unlock()
+		return nil, fmt.Errorf("cotillartc: duplicate offer from %s already accepted", addr)
 	}
 	if !replaceExisting && isPeerActiveOrPending(t.conns[addr]) {
 		t.mu.Unlock()
@@ -237,22 +241,22 @@ func (t *PionTransport) newPC(addr string, replaceExisting bool) (*peerConn, err
 	pcCfg := t.config
 	t.mu.Unlock()
 
-	if replaceExisting {
-		// Cleanly teardown any prior connection to this peer without firing onClose
-		t.closePeerInternal(addr, false)
-	}
-
 	pc, err := t.createPeerConnection(pcCfg)
 	if err != nil {
 		return nil, err
 	}
 
-	c := &peerConn{pc: pc, createdAt: time.Now(), closedCh: make(chan struct{})}
+	c := &peerConn{pc: pc, lastRemoteOffer: remoteOffer, createdAt: time.Now(), closedCh: make(chan struct{})}
 	t.mu.Lock()
 	if t.closed {
 		t.mu.Unlock()
 		_ = pc.Close()
 		return nil, fmt.Errorf("cotillartc: transport closed")
+	}
+	if remoteOffer != "" && isPeerActiveOrPending(t.conns[addr]) && t.conns[addr].lastRemoteOffer == remoteOffer {
+		t.mu.Unlock()
+		_ = pc.Close()
+		return nil, fmt.Errorf("cotillartc: duplicate offer from %s already accepted", addr)
 	}
 	if !replaceExisting && isPeerActiveOrPending(t.conns[addr]) {
 		t.mu.Unlock()
@@ -364,7 +368,7 @@ func (t *PionTransport) bindChannel(addr string, c *peerConn, dc *webrtc.DataCha
 
 // CreateOffer starts a connection to peerAddr and returns the local SDP offer (with ICE candidates gathered).
 func (t *PionTransport) CreateOffer(peerAddr string) (string, error) {
-	c, err := t.newPC(peerAddr, false)
+	c, err := t.newPC(peerAddr, false, "")
 	if err != nil {
 		return "", err
 	}
@@ -410,6 +414,10 @@ func (t *PionTransport) AcceptOffer(peerAddr, offerSDP string) (string, error) {
 	t.mu.Lock()
 	existing := t.conns[peerAddr]
 	duplicateOffer := isPeerActiveOrPending(existing) && existing.lastRemoteOffer != "" && existing.lastRemoteOffer == offerSDP
+	var existingPC *webrtc.PeerConnection
+	if duplicateOffer {
+		existingPC = existing.pc
+	}
 	glareImpolite := isPeerActiveOrPending(existing) &&
 		existing.pc != nil &&
 		!existing.open &&
@@ -418,19 +426,21 @@ func (t *PionTransport) AcceptOffer(peerAddr, offerSDP string) (string, error) {
 		t.self > peerAddr
 	t.mu.Unlock()
 	if duplicateOffer {
+		if existingPC != nil {
+			if ld := existingPC.LocalDescription(); ld != nil && ld.SDP != "" {
+				return ld.SDP, nil
+			}
+		}
 		return "", fmt.Errorf("cotillartc: duplicate offer from %s already accepted", peerAddr)
 	}
 	if glareImpolite {
 		return "", fmt.Errorf("cotillartc: offer glare with %s (keeping local offer)", peerAddr)
 	}
 
-	c, err := t.newPC(peerAddr, true)
+	c, err := t.newPC(peerAddr, true, offerSDP)
 	if err != nil {
 		return "", err
 	}
-	t.mu.Lock()
-	c.lastRemoteOffer = offerSDP
-	t.mu.Unlock()
 	c.pc.OnDataChannel(func(dc *webrtc.DataChannel) {
 		t.bindChannel(peerAddr, c, dc)
 	})

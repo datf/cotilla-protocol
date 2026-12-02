@@ -298,6 +298,7 @@ func (t *memoryWebRTCTransport) ClosePeer(addr string) {
 	other, wasOpen := t.openPeers[addr]
 	delete(t.openPeers, addr)
 	delete(t.pendingOffers, addr)
+	delete(t.pendingAnswers, addr)
 	onClose := t.onClose
 	t.mu.Unlock()
 
@@ -309,6 +310,7 @@ func (t *memoryWebRTCTransport) ClosePeer(addr string) {
 		_, otherOpen := other.openPeers[t.addr]
 		delete(other.openPeers, t.addr)
 		delete(other.pendingOffers, t.addr)
+		delete(other.pendingAnswers, t.addr)
 		otherOnClose := other.onClose
 		other.mu.Unlock()
 		if otherOpen && otherOnClose != nil {

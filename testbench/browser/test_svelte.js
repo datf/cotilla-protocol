@@ -142,8 +142,13 @@ function attachStrictObservers(page, label, opts = {}) {
       state.consoleLogs.shift();
     }
     if (type === "error") {
-      // Offline Google Fonts stylesheet fails to resolve in isolated container networks.
-      if (text.includes("ERR_NAME_NOT_RESOLVED") || referencesHostInText(text, "fonts.googleapis.com")) {
+      // Offline Google Fonts stylesheet fails to resolve (or aborts with ERR_NETWORK_CHANGED
+      // during container IPv6 DAD / netlink transitions) in isolated container networks.
+      if (
+        text.includes("ERR_NAME_NOT_RESOLVED") ||
+        text.includes("ERR_NETWORK_CHANGED") ||
+        referencesHostInText(text, "fonts.googleapis.com")
+      ) {
         return;
       }
       if (opts.allowConsoleErrorPredicate && opts.allowConsoleErrorPredicate(text)) {

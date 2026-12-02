@@ -232,17 +232,18 @@ func (t *PionTransport) closePeerInternal(addr string, notifyClose bool) {
 	}
 }
 
-func (t *PionTransport) newPC(addr string) (*peerConn, error) {
+func (t *PionTransport) newPC(addr string, remoteOffer string) (*peerConn, error) {
 	t.mu.Lock()
 	if t.closed {
 		t.mu.Unlock()
 		return nil, fmt.Errorf("cotillartc: transport closed")
 	}
+	if remoteOffer != "" && isPeerActiveOrPending(t.conns[addr]) && t.conns[addr].lastRemoteOffer == remoteOffer {
+		t.mu.Unlock()
+		return nil, fmt.Errorf("cotillartc: duplicate offer from %s already accepted", addr)
+	}
 	servers := CloneICEServers(t.iceServers)
 	t.mu.Unlock()
-
-	// Cleanly teardown any prior connection to this peer without firing onClose
-	t.closePeerInternal(addr, false)
 
 	ctor := getRTCPeerConnectionCtor()
 	if ctor.IsUndefined() || ctor.IsNull() {
@@ -273,10 +274,11 @@ func (t *PionTransport) newPC(addr string) (*peerConn, error) {
 
 	pc := ctor.New(cfg)
 	c := &peerConn{
-		pc:        pc,
-		createdAt: time.Now(),
-		state:     "new",
-		closedCh:  make(chan struct{}),
+		pc:              pc,
+		lastRemoteOffer: remoteOffer,
+		createdAt:       time.Now(),
+		state:           "new",
+		closedCh:        make(chan struct{}),
 	}
 
 	stateChangeFn := js.FuncOf(func(this js.Value, args []js.Value) any {
@@ -349,8 +351,17 @@ func (t *PionTransport) newPC(addr string) (*peerConn, error) {
 		c.close()
 		return nil, fmt.Errorf("cotillartc: transport closed")
 	}
+	if remoteOffer != "" && isPeerActiveOrPending(t.conns[addr]) && t.conns[addr].lastRemoteOffer == remoteOffer {
+		t.mu.Unlock()
+		c.close()
+		return nil, fmt.Errorf("cotillartc: duplicate offer from %s already accepted", addr)
+	}
+	prev := t.conns[addr]
 	t.conns[addr] = c
 	t.mu.Unlock()
+	if prev != nil {
+		prev.close()
+	}
 
 	return c, nil
 }
@@ -533,7 +544,7 @@ func (t *PionTransport) CreateOffer(peerAddr string) (string, error) {
 	if t.HasActiveOrPending(peerAddr) {
 		return "", fmt.Errorf("cotillartc: peer %s already has active or pending connection", peerAddr)
 	}
-	c, err := t.newPC(peerAddr)
+	c, err := t.newPC(peerAddr, "")
 	if err != nil {
 		return "", err
 	}
@@ -581,6 +592,10 @@ func (t *PionTransport) AcceptOffer(peerAddr, offerSDP string) (string, error) {
 	t.mu.Lock()
 	existing := t.conns[peerAddr]
 	duplicateOffer := isPeerActiveOrPending(existing) && existing.lastRemoteOffer != "" && existing.lastRemoteOffer == offerSDP
+	var existingPC js.Value
+	if duplicateOffer {
+		existingPC = existing.pc
+	}
 	glareImpolite := isPeerActiveOrPending(existing) &&
 		!existing.pc.IsUndefined() && !existing.pc.IsNull() &&
 		!existing.open &&
@@ -589,19 +604,23 @@ func (t *PionTransport) AcceptOffer(peerAddr, offerSDP string) (string, error) {
 		t.self > peerAddr
 	t.mu.Unlock()
 	if duplicateOffer {
+		if !existingPC.IsUndefined() && !existingPC.IsNull() {
+			if ld := existingPC.Get("localDescription"); !ld.IsNull() && !ld.IsUndefined() {
+				if sdp := ld.Get("sdp").String(); sdp != "" {
+					return sdp, nil
+				}
+			}
+		}
 		return "", fmt.Errorf("cotillartc: duplicate offer from %s already accepted", peerAddr)
 	}
 	if glareImpolite {
 		return "", fmt.Errorf("cotillartc: offer glare with %s (keeping local offer)", peerAddr)
 	}
 
-	c, err := t.newPC(peerAddr)
+	c, err := t.newPC(peerAddr, offerSDP)
 	if err != nil {
 		return "", err
 	}
-	t.mu.Lock()
-	c.lastRemoteOffer = offerSDP
-	t.mu.Unlock()
 	pc := c.pc
 
 	dataChannelFn := js.FuncOf(func(this js.Value, args []js.Value) any {

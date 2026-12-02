@@ -491,27 +491,38 @@ func TestPerf_HyParView_NoIslandsAndSignalingReconnect(t *testing.T) {
 
 	// Completely sever node 5 (even in fallbackMode=true) and clear its passive view
 	// BEFORE closing its links so RemovePeer cannot immediately re-dial via remaining links.
-	// Also remove node 5 from surviving peers' passive views so it is genuinely isolated and
-	// the REAL StartMeshSupervisor must detect 0 active peers, fire OnAnchorDeficit, and rejoin via signaling.
+	// Also clear in-flight pending offers/answers and passive entries referencing node 5 on
+	// surviving peers so an in-flight handshake cannot resurrect a link before OnAnchorDeficit fires.
 	nodes[5].SetFallbackMode(true)
-	for _, desc := range nodes[5].overlay.PassivePeers() {
-		nodes[5].overlay.RemovePassive(desc.SignPub)
-	}
 	node5Addr := nodes[5].Address()
-	for i, n := range nodes {
-		if i == 5 || killed[i] {
-			continue
+	for pass := 0; pass < 2; pass++ {
+		for _, desc := range nodes[5].overlay.PassivePeers() {
+			nodes[5].overlay.RemovePassive(desc.SignPub)
 		}
-		n.overlay.RemovePassive(node5Addr)
-	}
-	node5Peers := transports[5].Peers()
-	transports[5].ClearPending()
-	for _, p := range node5Peers {
-		transports[5].ClosePeer(p)
-	}
-	transports[5].ClearPending()
-	for _, p := range node5Peers {
-		nodes[5].RemovePeer(p)
+		for i, n := range nodes {
+			if i == 5 || killed[i] {
+				continue
+			}
+			n.overlay.RemovePassive(node5Addr)
+			transports[i].ClosePeer(node5Addr)
+		}
+		node5Peers := transports[5].Peers()
+		transports[5].ClearPending()
+		for _, p := range node5Peers {
+			transports[5].ClosePeer(p)
+		}
+		transports[5].ClearPending()
+		for _, p := range nodes[5].overlay.ActivePeers() {
+			nodes[5].RemovePeer(p)
+		}
+		for {
+			select {
+			case <-transports[5].inbox:
+			default:
+				goto drained
+			}
+		}
+	drained:
 	}
 
 	// Wait for the real supervisors + HyParView + PortWebRTCSignal to heal into 1 connected P2P component

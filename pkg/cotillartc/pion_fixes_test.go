@@ -215,10 +215,22 @@ func TestPionTransport_DuplicateAcceptOfferDoesNotTearDownPending(t *testing.T) 
 		t.Fatalf("first AcceptOffer failed: err=%v len=%d", err, len(ans1))
 	}
 
+	trB.mu.Lock()
+	firstConn := trB.conns["peer-a"]
+	trB.mu.Unlock()
+
 	// Re-delivering the exact same offer (e.g., impolite glare re-transmission) while the first
-	// answer handshake is still in progress must be ignored rather than tearing down the PC.
-	if _, err := trB.AcceptOffer("peer-a", offerSDP); err == nil {
-		t.Fatal("expected duplicate AcceptOffer with identical SDP to be rejected while pending")
+	// answer handshake is still in progress must reuse the existing PC and return its answer SDP
+	// without tearing down the live handshake.
+	ans2, err := trB.AcceptOffer("peer-a", offerSDP)
+	if err != nil || ans2 == "" {
+		t.Fatalf("expected duplicate AcceptOffer to return existing ready answer SDP, got err=%v len=%d", err, len(ans2))
+	}
+	trB.mu.Lock()
+	sameConn := trB.conns["peer-a"] == firstConn
+	trB.mu.Unlock()
+	if !sameConn {
+		t.Fatal("duplicate AcceptOffer replaced the existing pending PeerConnection")
 	}
 
 	if err := trA.AcceptAnswer("peer-b", ans1); err != nil {
