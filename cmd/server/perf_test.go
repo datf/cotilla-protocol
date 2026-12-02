@@ -156,10 +156,23 @@ func TestPerf_SignalingServer_MaxClientsChurnAndLeaks(t *testing.T) {
 				}
 			}
 
-			// Enforce bounded memory per client+server Pion PC pair (accommodating -race instrumentation).
-			perfcheck.AssertHeapGrowthBounded(t, heapBefore, heapPeak, uint64(clientCount)*4096, fmt.Sprintf("Signaling_%d_Clients", clientCount))
-			t.Logf("Signaling %d real WebRTC clients (anchors=%d/%d) in %v (%.1f clients/s) | %.1f KB/client | Heap: %d -> %d KB",
-				clientCount, len(hub.Anchors()), targetPool, elapsed, float64(clientCount)/elapsed.Seconds(), kbPerClient, heapBefore.HeapAllocKB, heapPeak.HeapAllocKB)
+			// Enforce bounded peak memory per client+server Pion PC pair (2x headroom under -race instrumentation).
+			kbBudgetPerClient := uint64(4096)
+			if perfcheck.RaceEnabled {
+				kbBudgetPerClient = 8192
+			}
+			perfcheck.AssertHeapGrowthBounded(t, heapBefore, heapPeak, uint64(clientCount)*kbBudgetPerClient, fmt.Sprintf("Signaling_%d_Clients_Peak", clientCount))
+
+			// Verify teardown releases peer buffers (bounded retained heap after closing hub and clients).
+			heapAfter := perfcheck.TakeHeapSnapshot()
+			retainedBudgetKB := uint64(clientCount) * 1024
+			if perfcheck.RaceEnabled {
+				retainedBudgetKB = uint64(clientCount) * 2048
+			}
+			perfcheck.AssertHeapGrowthBounded(t, heapBefore, heapAfter, retainedBudgetKB, fmt.Sprintf("Signaling_%d_Clients_Retained", clientCount))
+
+			t.Logf("Signaling %d real WebRTC clients (anchors=%d/%d) in %v (%.1f clients/s) | %.1f KB/client | Heap: %d -> %d -> %d KB",
+				clientCount, len(hub.Anchors()), targetPool, elapsed, float64(clientCount)/elapsed.Seconds(), kbPerClient, heapBefore.HeapAllocKB, heapPeak.HeapAllocKB, heapAfter.HeapAllocKB)
 		})
 	}
 	baseG.AssertSettled(t, 8, 8*time.Second)
