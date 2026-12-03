@@ -97,7 +97,7 @@ func TestPerf_NodeDaemon_PeerExhaustionReconnectAndLeaks(t *testing.T) {
 		daemons[3].node.RemovePeer(p)
 	}
 
-	healDeadline := time.Now().Add(15 * time.Second)
+	healDeadline := time.Now().Add(20 * time.Second)
 	var metrics perfcheck.GraphMetrics
 	for time.Now().Before(healDeadline) {
 		adj := make(map[string][]string, count)

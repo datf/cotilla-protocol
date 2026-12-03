@@ -55,9 +55,15 @@ func (v *OverlayView) AddActive(signPub string, isGateway bool) bool {
 		return false
 	}
 	enc := v.encKeys[signPub]
+	chHashes := make(map[uint32]bool)
 	if desc, ok := v.passive[signPub]; ok {
 		if enc == "" {
 			enc = desc.EncPub
+		}
+		for _, h := range desc.ChannelHashes {
+			if h != 0 {
+				chHashes[h] = true
+			}
 		}
 		delete(v.passive, signPub)
 	}
@@ -67,7 +73,7 @@ func (v *OverlayView) AddActive(signPub string, isGateway bool) bool {
 		JoinedAt:      now,
 		LastSeen:      now,
 		IsGateway:     isGateway,
-		ChannelHashes: make(map[uint32]bool),
+		ChannelHashes: chHashes,
 	}
 	return true
 }

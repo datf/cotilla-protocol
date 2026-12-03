@@ -146,7 +146,9 @@ func checkMessageReceived(name, url, expectedText string) {
 		}
 		time.Sleep(200 * time.Millisecond)
 	}
-	fatal("container %s did not receive expected message: %s", name, expectedText)
+	var st StatusResponse
+	_ = getJSON(url+"/status", &st)
+	fatal("container %s did not receive expected message: %s (status: peers=%d msgs=%d)", name, expectedText, len(st.Peers), st.MessagesCount)
 }
 
 func checkDMMessageReceived(name, url, expectedText string) {

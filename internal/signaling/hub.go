@@ -280,6 +280,12 @@ func (h *Hub) HandlePeerClose(peerAddr string) {
 	if h.closed.Load() {
 		return
 	}
+	// Ignore stale async close notifications if the peer already reconnected on a new DataChannel.
+	for _, p := range h.transport.Peers() {
+		if p == peerAddr {
+			return
+		}
+	}
 	// Signaling server never dials disconnected clients back from passive view; clients reconnect via /ws.
 	h.node.Overlay().RemoveActive(peerAddr, false)
 

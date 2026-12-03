@@ -232,7 +232,7 @@ func (t *PionTransport) closePeerInternal(addr string, notifyClose bool) {
 	}
 }
 
-func (t *PionTransport) newPC(addr string, remoteOffer string) (*peerConn, error) {
+func (t *PionTransport) newPC(addr string, replaceExisting bool, remoteOffer string) (*peerConn, error) {
 	t.mu.Lock()
 	if t.closed {
 		t.mu.Unlock()
@@ -241,6 +241,10 @@ func (t *PionTransport) newPC(addr string, remoteOffer string) (*peerConn, error
 	if remoteOffer != "" && isPeerActiveOrPending(t.conns[addr]) && t.conns[addr].lastRemoteOffer == remoteOffer {
 		t.mu.Unlock()
 		return nil, fmt.Errorf("cotillartc: duplicate offer from %s already accepted", addr)
+	}
+	if !replaceExisting && isPeerActiveOrPending(t.conns[addr]) {
+		t.mu.Unlock()
+		return nil, fmt.Errorf("cotillartc: peer %s already has active or pending connection", addr)
 	}
 	servers := CloneICEServers(t.iceServers)
 	t.mu.Unlock()
@@ -355,6 +359,11 @@ func (t *PionTransport) newPC(addr string, remoteOffer string) (*peerConn, error
 		t.mu.Unlock()
 		c.close()
 		return nil, fmt.Errorf("cotillartc: duplicate offer from %s already accepted", addr)
+	}
+	if !replaceExisting && isPeerActiveOrPending(t.conns[addr]) {
+		t.mu.Unlock()
+		c.close()
+		return nil, fmt.Errorf("cotillartc: peer %s already has active or pending connection", addr)
 	}
 	prev := t.conns[addr]
 	t.conns[addr] = c
@@ -544,7 +553,7 @@ func (t *PionTransport) CreateOffer(peerAddr string) (string, error) {
 	if t.HasActiveOrPending(peerAddr) {
 		return "", fmt.Errorf("cotillartc: peer %s already has active or pending connection", peerAddr)
 	}
-	c, err := t.newPC(peerAddr, "")
+	c, err := t.newPC(peerAddr, false, "")
 	if err != nil {
 		return "", err
 	}
@@ -596,6 +605,11 @@ func (t *PionTransport) AcceptOffer(peerAddr, offerSDP string) (string, error) {
 	if duplicateOffer {
 		existingPC = existing.pc
 	}
+	alreadyStable := isPeerActiveOrPending(existing) &&
+		!existing.pc.IsUndefined() && !existing.pc.IsNull() &&
+		!existing.open &&
+		existing.pc.Get("signalingState").String() == "stable" &&
+		!existing.pc.Get("remoteDescription").IsNull() && !existing.pc.Get("remoteDescription").IsUndefined()
 	glareImpolite := isPeerActiveOrPending(existing) &&
 		!existing.pc.IsUndefined() && !existing.pc.IsNull() &&
 		!existing.open &&
@@ -613,11 +627,14 @@ func (t *PionTransport) AcceptOffer(peerAddr, offerSDP string) (string, error) {
 		}
 		return "", fmt.Errorf("cotillartc: duplicate offer from %s already accepted", peerAddr)
 	}
+	if alreadyStable {
+		return "", fmt.Errorf("cotillartc: handshake with %s already in stable state", peerAddr)
+	}
 	if glareImpolite {
 		return "", fmt.Errorf("cotillartc: offer glare with %s (keeping local offer)", peerAddr)
 	}
 
-	c, err := t.newPC(peerAddr, offerSDP)
+	c, err := t.newPC(peerAddr, true, offerSDP)
 	if err != nil {
 		return "", err
 	}

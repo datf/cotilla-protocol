@@ -327,6 +327,10 @@ func TestSignaling_HubCloseQuiescesAsyncSolicitAndCallbacks(t *testing.T) {
 	trs[1].Close()
 	hub.Close()
 
+	// Allow any UDP/SCTP frames already queued in the kernel before hub.Close() tore down
+	// its PeerConnections to drain before arming the post-close assertion.
+	time.Sleep(30 * time.Millisecond)
+
 	closedFlag.Lock()
 	hubClosed = true
 	closedFlag.Unlock()

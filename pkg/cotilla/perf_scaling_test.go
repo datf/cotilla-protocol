@@ -688,6 +688,12 @@ func TestPerf_MaxHopsAndScaleCapacity(t *testing.T) {
 			t.Fatalf("JoinPublicChannel(%d): %v", i, err)
 		}
 	}
+	// Cancel JoinPublicChannel's expanding-ring group discovery and let initial BroadcastPeerInfo
+	// settle so handleGroupDiscover -> BroadcastPeerInfo cannot trigger catch-up sync across hop 6 -> 7.
+	for _, n := range chainNodes {
+		n.broadcaster.CancelAll()
+	}
+	time.Sleep(50 * time.Millisecond)
 	maxPublic := measureReach(chainCfg.PublicGroupTTL, func() {
 		if _, err := chainNodes[0].SendChannelMessage(pubRoomID, "public-ttl-probe"); err != nil {
 			t.Fatalf("SendChannelMessage(public): %v", err)

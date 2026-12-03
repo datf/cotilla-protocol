@@ -418,6 +418,11 @@ func (t *PionTransport) AcceptOffer(peerAddr, offerSDP string) (string, error) {
 	if duplicateOffer {
 		existingPC = existing.pc
 	}
+	alreadyStable := isPeerActiveOrPending(existing) &&
+		existing.pc != nil &&
+		!existing.open &&
+		existing.pc.SignalingState() == webrtc.SignalingStateStable &&
+		existing.pc.RemoteDescription() != nil
 	glareImpolite := isPeerActiveOrPending(existing) &&
 		existing.pc != nil &&
 		!existing.open &&
@@ -432,6 +437,9 @@ func (t *PionTransport) AcceptOffer(peerAddr, offerSDP string) (string, error) {
 			}
 		}
 		return "", fmt.Errorf("cotillartc: duplicate offer from %s already accepted", peerAddr)
+	}
+	if alreadyStable {
+		return "", fmt.Errorf("cotillartc: handshake with %s already in stable state", peerAddr)
 	}
 	if glareImpolite {
 		return "", fmt.Errorf("cotillartc: offer glare with %s (keeping local offer)", peerAddr)

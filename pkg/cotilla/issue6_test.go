@@ -184,3 +184,78 @@ func TestAppDistribution_DeferredMultiHopDiscovery3Peers(t *testing.T) {
 		t.Fatal("downloaded bundle bytes do not match signed seeder bundle")
 	}
 }
+
+// TestHandleWebRTCSignal_RelayedReconnectAcceptedWhenReceiverHigherAddr3Peers verifies across
+// a 3-peer mesh (Low <-> Relay <-> High) that if Low restarts while High still holds a stale
+// open connection to Low and High.Address() > Low.Address(), a relayed reconnect offer from Low
+// via Relay is NOT dropped by glare suppression and calls AcceptOffer on High.
+func TestHandleWebRTCSignal_RelayedReconnectAcceptedWhenReceiverHigherAddr3Peers(t *testing.T) {
+	bus := newMemoryWebRTCBus()
+	roomKey, err := GenerateRoomKey()
+	if err != nil {
+		t.Fatalf("GenerateRoomKey: %v", err)
+	}
+
+	makeNode := func(seed string) (*Node, *countingWebRTCTransport) {
+		id, err := NewIdentityFromSeed([]byte(seed))
+		if err != nil {
+			t.Fatalf("NewIdentityFromSeed: %v", err)
+		}
+		rawTr := bus.newTransport(id.Address())
+		tr := &countingWebRTCTransport{memoryWebRTCTransport: rawTr}
+		cfg := DefaultConfig()
+		n := NewNode(id, "reconnect-glare-room", roomKey, cfg, tr, Hooks{})
+		rawTr.onData = func(from string, data []byte) { n.HandleWire(from, data) }
+		rawTr.onClose = func(addr string) { n.RemovePeer(addr) }
+		t.Cleanup(func() {
+			n.StopMeshSupervisor()
+			rawTr.Close()
+		})
+		return n, tr
+	}
+
+	n1, tr1 := makeNode("issue6-reconnect-peer-1-00000000001")
+	n2, tr2 := makeNode("issue6-reconnect-peer-2-00000000002")
+	relay, trRelay := makeNode("issue6-reconnect-relay-3-0000000003")
+
+	low, trLow, high, trHigh := n1, tr1, n2, tr2
+	if low.Address() > high.Address() {
+		low, trLow, high, trHigh = n2, tr2, n1, tr1
+	}
+
+	// Establish 3-peer mesh: Low <-> High, Low <-> Relay, High <-> Relay.
+	trLow.ConnectDirect(trHigh.memoryWebRTCTransport)
+	trLow.ConnectDirect(trRelay.memoryWebRTCTransport)
+	trHigh.ConnectDirect(trRelay.memoryWebRTCTransport)
+	low.AddPeer(high.Address())
+	low.AddPeer(relay.Address())
+	high.AddPeer(low.Address())
+	high.AddPeer(relay.Address())
+	relay.AddPeer(low.Address())
+	relay.AddPeer(high.Address())
+
+	// Simulate Low restarting while High still sees Low as open (stale DataChannel):
+	// deliver a relayed PortWebRTCSignal offer from Low to High via Relay (from == relay != low).
+	offerPkt, err := NewUnicastPacket(low.ID, high.Address(), high.ID.EncAddress(), PortWebRTCSignal, low.Cfg.GossipTTL, WebRTCSignalPayload{
+		Kind: "offer",
+		SDP:  "v=0\r\no=- 999 0 IN IP4 127.0.0.1\r\n",
+	})
+	if err != nil {
+		t.Fatalf("NewUnicastPacket: %v", err)
+	}
+	raw, err := MarshalPacket(offerPkt)
+	if err != nil {
+		t.Fatalf("MarshalPacket: %v", err)
+	}
+	high.HandleWire(relay.Address(), raw)
+
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if trHigh.acceptOfferCalls.Load() >= 1 {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("expected High (%s > %s) to accept relayed reconnect offer despite stale open link, got acceptOfferCalls=%d",
+		high.Address()[:8], low.Address()[:8], trHigh.acceptOfferCalls.Load())
+}

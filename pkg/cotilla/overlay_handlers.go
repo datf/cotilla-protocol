@@ -110,6 +110,18 @@ func (n *Node) dialCandidates(candidates []PeerDescriptor) {
 	}
 }
 
+func (n *Node) dialPriorityCandidate(cand PeerDescriptor) {
+	rtc, ok := n.Transport.(WebRTCTransport)
+	if !ok || n.shouldSkipDial(cand.SignPub) {
+		return
+	}
+	if len(n.overlay.ActivePeers()) >= n.Cfg.MaxPeers+2 {
+		return
+	}
+	targetSign, targetEnc := cand.SignPub, cand.EncPub
+	n.startBG(func() { n.initiateWebRTCOffer(rtc, targetSign, targetEnc) })
+}
+
 func (n *Node) shouldSkipDial(addr string) bool {
 	if addr == "" || addr == n.Address() || n.IsGatewayPeer(addr) || n.isEvictedEverywhere(addr) {
 		return true
@@ -149,24 +161,31 @@ func (n *Node) handleWebRTCSignal(from string, pkt *Packet, sig *WebRTCSignalPay
 	}
 	switch sig.Kind {
 	case "offer":
-		// Never tear down an already-open DataChannel on a late or duplicate offer.
-		if n.hasConnectedPeer(pkt.From) {
+		// Never tear down a demonstrably live DataChannel when an offer arrives directly over it.
+		// Relayed duplicate offers with the same SDP are also deduplicated in AcceptOffer,
+		// while a relayed brand-new offer from a peer whose old link died before our dc.OnClose
+		// fired is allowed to re-establish the connection.
+		if n.hasConnectedPeer(pkt.From) && from == pkt.From {
 			return
 		}
 		// Polite/impolite glare resolution: if we already have an outbound pending offer
 		// to pkt.From and are not yet connected, the lexicographically larger address wins.
 		// Re-transmit our ready local offer so a previously lost offer resolves in 1 RTT.
-		if checker, ok := n.Transport.(interface{ HasActiveOrPending(string) bool }); ok && checker.HasActiveOrPending(pkt.From) {
-			if n.Address() > pkt.From {
-				if provider, ok := n.Transport.(interface{ PendingLocalOffer(string) string }); ok {
-					if localSDP := provider.PendingLocalOffer(pkt.From); localSDP != "" {
-						peerSign, peerEnc := pkt.From, pkt.FromEnc
-						n.startBG(func() {
-							_ = n.sendUnicastPacket(peerSign, peerEnc, PortWebRTCSignal, WebRTCSignalPayload{Kind: "offer", SDP: localSDP})
-						})
+		// Do not apply glare suppression when we still have a stale open link and a relayed
+		// brand-new reconnect offer arrives (from != pkt.From).
+		if !n.hasConnectedPeer(pkt.From) {
+			if checker, ok := n.Transport.(interface{ HasActiveOrPending(string) bool }); ok && checker.HasActiveOrPending(pkt.From) {
+				if n.Address() > pkt.From {
+					if provider, ok := n.Transport.(interface{ PendingLocalOffer(string) string }); ok {
+						if localSDP := provider.PendingLocalOffer(pkt.From); localSDP != "" {
+							peerSign, peerEnc := pkt.From, pkt.FromEnc
+							n.startBG(func() {
+								_ = n.sendUnicastPacket(peerSign, peerEnc, PortWebRTCSignal, WebRTCSignalPayload{Kind: "offer", SDP: localSDP})
+							})
+						}
 					}
+					return
 				}
-				return
 			}
 		}
 		peerSign, peerEnc, offerSDP := pkt.From, pkt.FromEnc, sig.SDP
@@ -362,7 +381,11 @@ func (n *Node) handleGroupDiscover(from string, pkt *Packet, ch *ChannelState, g
 	if !n.shouldSkipDial(pkt.From) {
 		desc := PeerDescriptor{SignPub: pkt.From, EncPub: pkt.FromEnc, ChannelHashes: []uint32{ch.ChannelHash}}
 		n.overlay.AddPassive(desc)
-		n.dialCandidates([]PeerDescriptor{desc})
+		if n.overlay.ChannelPeerCount(ch.ChannelHash) < n.Cfg.GroupTargetPeers(ch.Kind) {
+			n.dialPriorityCandidate(desc)
+		} else {
+			n.dialCandidates([]PeerDescriptor{desc})
+		}
 	} else {
 		go n.BroadcastPeerInfo()
 	}

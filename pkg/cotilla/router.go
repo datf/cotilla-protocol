@@ -327,8 +327,9 @@ func (n *Node) selectForwardTargets(excludeFrom string, pkt *Packet, fanout int)
 		}
 		return candidates
 	}
-	candidates := append(nonGW, gw...)
-	mrand.Shuffle(len(candidates), func(i, j int) { candidates[i], candidates[j] = candidates[j], candidates[i] })
+	mrand.Shuffle(len(gw), func(i, j int) { gw[i], gw[j] = gw[j], gw[i] })
+	mrand.Shuffle(len(nonGW), func(i, j int) { nonGW[i], nonGW[j] = nonGW[j], nonGW[i] })
+	candidates := append(gw, nonGW...)
 	if fanout > 0 && len(candidates) > fanout {
 		candidates = candidates[:fanout]
 	}

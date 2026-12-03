@@ -245,3 +245,45 @@ func TestPionTransport_DuplicateAcceptOfferDoesNotTearDownPending(t *testing.T) 
 	}
 	t.Fatalf("expected DataChannel to open cleanly after duplicate offer was ignored (A=%d B=%d)", len(trA.Peers()), len(trB.Peers()))
 }
+
+func TestPionTransport_LateGlareOfferDoesNotTearDownStableHandshake(t *testing.T) {
+	trHigh := New("peer-z", nil, nil)
+	trLow := New("peer-a", nil, nil)
+	trStale := New("peer-a-stale", nil, nil)
+	defer trHigh.Close()
+	defer trLow.Close()
+	defer trStale.Close()
+
+	// Simulate simultaneous glare: trHigh offers to trLow, trLow accepts and answers,
+	// trHigh applies the answer (entering SignalingStateStable while ICE/DTLS is connecting),
+	// and THEN an older glare offer from trLow arrives at trHigh.
+	offerHigh, err := trHigh.CreateOffer("peer-a")
+	if err != nil {
+		t.Fatalf("trHigh CreateOffer: %v", err)
+	}
+	staleOfferLow, err := trStale.CreateOffer("peer-z")
+	if err != nil {
+		t.Fatalf("trStale CreateOffer: %v", err)
+	}
+	ansLow, err := trLow.AcceptOffer("peer-z", offerHigh)
+	if err != nil {
+		t.Fatalf("trLow AcceptOffer: %v", err)
+	}
+	if err := trHigh.AcceptAnswer("peer-a", ansLow); err != nil {
+		t.Fatalf("trHigh AcceptAnswer: %v", err)
+	}
+
+	// Late glare offer must be rejected while trHigh is already in Stable finishing DTLS/SCTP.
+	if _, err := trHigh.AcceptOffer("peer-a", staleOfferLow); err == nil {
+		t.Fatal("expected late glare offer to be rejected while PeerConnection is already in Stable state")
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if len(trHigh.Peers()) == 1 && len(trLow.Peers()) == 1 {
+			return
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	t.Fatalf("expected DataChannel to open cleanly after late glare offer was rejected (high=%d low=%d)", len(trHigh.Peers()), len(trLow.Peers()))
+}

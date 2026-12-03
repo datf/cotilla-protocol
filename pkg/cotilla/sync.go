@@ -199,7 +199,17 @@ func (n *Node) pickSyncTargets(ch *ChannelState) []string {
 		ch.syncBatchSize = 1
 		unqueried = append(unqueried, live...)
 	}
-	mrand.Shuffle(len(unqueried), func(i, j int) { unqueried[i], unqueried[j] = unqueried[j], unqueried[i] })
+	var chUnqueried, otherUnqueried []string
+	for _, p := range unqueried {
+		if n.overlay.IsChannelPeer(p, ch.ChannelHash) {
+			chUnqueried = append(chUnqueried, p)
+		} else {
+			otherUnqueried = append(otherUnqueried, p)
+		}
+	}
+	mrand.Shuffle(len(chUnqueried), func(i, j int) { chUnqueried[i], chUnqueried[j] = chUnqueried[j], chUnqueried[i] })
+	mrand.Shuffle(len(otherUnqueried), func(i, j int) { otherUnqueried[i], otherUnqueried[j] = otherUnqueried[j], otherUnqueried[i] })
+	unqueried = append(chUnqueried, otherUnqueried...)
 	batch := ch.syncBatchSize
 	if batch <= 0 {
 		batch = 1

@@ -645,16 +645,39 @@ func (n *Node) checkAnchorDeficit() {
 }
 
 func (n *Node) maintainGroupQuotas() {
+	if len(n.liveNonGatewayPeers()) == 0 {
+		return
+	}
 	n.mu.RLock()
 	var need []*ChannelState
+	var needAdmit bool
+	var syncRooms []string
+	now := time.Now()
 	for _, ch := range n.channels {
 		if n.overlay.ChannelPeerCount(ch.ChannelHash) < n.Cfg.GroupTargetPeers(ch.Kind) {
 			need = append(need, ch)
+		}
+		if ch.Kind == ChannelPrivate && !ch.IsAppDist && ch.evictedPeers[n.Address()] == 0 {
+			if ch.joinedEpoch == 0 {
+				needAdmit = true
+			}
+			ch.syncMutex.Lock()
+			stale := !ch.syncActive && (ch.syncLastReqAt.IsZero() || now.Sub(ch.syncLastReqAt) >= 6*time.Second)
+			ch.syncMutex.Unlock()
+			if stale {
+				syncRooms = append(syncRooms, ch.RoomID)
+			}
 		}
 	}
 	n.mu.RUnlock()
 	for _, ch := range need {
 		n.startGroupDiscovery(ch)
+	}
+	if needAdmit {
+		n.startBG(n.BroadcastPeerInfo)
+	}
+	for _, roomID := range syncRooms {
+		_ = n.RequestCatchUpForChannel(roomID)
 	}
 }
 
