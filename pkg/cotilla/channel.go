@@ -145,6 +145,7 @@ type ChannelState struct {
 	syncActive       bool
 	syncLastReqAt    time.Time
 	syncLastRespAt   time.Time
+	lastPeerInfoAt   time.Time
 
 	// Public App Distribution metadata
 	IsAppDist        bool

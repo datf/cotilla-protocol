@@ -133,6 +133,20 @@ func (t *filterTransport) AcceptAnswer(peerAddr, answerSDP string) error {
 	return fmt.Errorf("no base transport")
 }
 
+func (t *filterTransport) HasActiveOrPending(addr string) bool {
+	if t.base != nil {
+		return t.base.HasActiveOrPending(addr)
+	}
+	return false
+}
+
+func (t *filterTransport) PendingLocalOffer(addr string) string {
+	if t.base != nil {
+		return t.base.PendingLocalOffer(addr)
+	}
+	return ""
+}
+
 type dmRelayTransport struct {
 	app  *ClientApp
 	base *filterTransport

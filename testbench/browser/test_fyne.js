@@ -101,7 +101,7 @@ async function waitUntil(fn, timeoutMs, desc) {
     }
     await new Promise((r) => setTimeout(r, 250));
   }
-  logFail(`Timed out waiting for ${desc}${lastErr ? ` (lastErr=${lastErr.message})` : ""}`);
+  throw new Error(`Timed out waiting for ${desc}${lastErr ? ` (lastErr=${lastErr.message})` : ""}`);
 }
 
 async function resetFyneClients(clients = ALL_FYNE) {

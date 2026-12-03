@@ -325,6 +325,7 @@ func (n *Node) handleEpochCommitInternal(from string, commit *EpochCommit, maxSk
 	evicted := ch.evictedPeers[commit.Evictor] > 0
 	admitted := n.isAdmittedMemberLocked(ch, commit.Evictor)
 	joinedEpoch := ch.joinedEpoch
+	currentEpoch := ch.currentEpoch
 	n.mu.RUnlock()
 
 	if evicted || (joinedEpoch > 0 && !admitted) {
@@ -334,7 +335,8 @@ func (n *Node) handleEpochCommitInternal(from string, commit *EpochCommit, maxSk
 		n.handleSelfEvictionCommit(ch, commit)
 		return
 	}
-	if commit.MLSWelcome != nil && joinedEpoch == 0 && (commit.AddedPeer == "" || commit.AddedPeer == n.Address()) {
+	if commit.MLSWelcome != nil && ((joinedEpoch == 0 && (commit.AddedPeer == "" || commit.AddedPeer == n.Address())) ||
+		(commit.AddedPeer == n.Address() && commit.EpochID > currentEpoch)) {
 		n.handleWelcomeCommit(ch, commit)
 		return
 	}
@@ -401,7 +403,7 @@ func (n *Node) installWelcomeGroup(ch *ChannelState, grp *MLSGroup, commit *Epoc
 	defer n.mu.Unlock()
 	// Re-check under n.mu.Lock() to prevent TOCTOU from concurrent/duplicate Welcomes
 	// (e.g. live PortEpochCommit + PortSyncRes) overwriting or regressing an admitted epoch.
-	if ch.joinedEpoch != 0 || (ch.currentEpoch > 0 && commit.EpochID <= ch.currentEpoch) {
+	if (ch.joinedEpoch != 0 && commit.AddedPeer != n.Address()) || (ch.currentEpoch > 0 && commit.EpochID <= ch.currentEpoch) {
 		return false
 	}
 	ch.mlsGroup = grp

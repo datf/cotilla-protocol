@@ -122,8 +122,6 @@ func (n *Node) BroadcastPeerInfo() {
 	if n.Transport == nil {
 		return
 	}
-	now := time.Now().UnixMilli()
-	sig := hex.EncodeToString(n.ID.Sign(CanonicalPeerInfo(n.Address(), n.ID.EncAddress(), now)))
 
 	n.mu.RLock()
 	channels := make([]*ChannelState, 0, len(n.channels))
@@ -135,19 +133,28 @@ func (n *Node) BroadcastPeerInfo() {
 	n.mu.RUnlock()
 
 	for _, ch := range channels {
-		n.mu.RLock()
-		pi := PeerInfoFrame{
-			RoomID:     ch.RoomID,
-			SignPub:    n.Address(),
-			EncPub:     n.ID.EncAddress(),
-			Timestamp:  now,
-			Signature:  sig,
-			Invite:     ch.channelInvite.Redacted(),
-			KeyPackage: ch.myKeyPackage,
-		}
-		n.mu.RUnlock()
-		_ = n.sendBootstrapGroupPacket(ch, BroadcastAddr, PortGroupPeerInfo, &pi)
+		n.sendPeerInfoTo(ch, BroadcastAddr)
 	}
+}
+
+func (n *Node) sendPeerInfoTo(ch *ChannelState, target string) {
+	if n.Transport == nil || ch == nil {
+		return
+	}
+	now := time.Now().UnixMilli()
+	sig := hex.EncodeToString(n.ID.Sign(CanonicalPeerInfo(n.Address(), n.ID.EncAddress(), now)))
+	n.mu.RLock()
+	pi := PeerInfoFrame{
+		RoomID:     ch.RoomID,
+		SignPub:    n.Address(),
+		EncPub:     n.ID.EncAddress(),
+		Timestamp:  now,
+		Signature:  sig,
+		Invite:     ch.channelInvite.Redacted(),
+		KeyPackage: ch.myKeyPackage,
+	}
+	n.mu.RUnlock()
+	_ = n.sendBootstrapGroupPacket(ch, target, PortGroupPeerInfo, &pi)
 }
 
 func (n *Node) sendBootstrapGroupPacket(ch *ChannelState, to string, port Port, body any) error {
@@ -201,12 +208,16 @@ func (n *Node) handlePeerInfo(from string, pi *PeerInfoFrame) {
 		inviter = pi.Invite.InviterPub
 	}
 	n.mu.RLock()
-	needWelcomeSync := ch.Kind == ChannelPrivate && !ch.IsAppDist && ch.joinedEpoch == 0
+	needWelcomeSync := ch.Kind == ChannelPrivate && !ch.IsAppDist && ch.channelInvite != nil && ch.joinedEpoch == 0
+	canAdmit := ch.joinedEpoch > 0 || ch.mlsGroup != nil || inviter != ""
 	n.mu.RUnlock()
 	if needWelcomeSync && pi.SignPub != n.Address() {
 		n.triggerCatchUpForChannel(ch.RoomID)
 	}
-	go n.maybeAdmitMemberInChannel(ch.RoomID, pi.SignPub, pi.KeyPackage, inviter)
+	if canAdmit {
+		roomID, signPub, kp := ch.RoomID, pi.SignPub, pi.KeyPackage
+		n.startBG(func() { n.maybeAdmitMemberInChannel(roomID, signPub, kp, inviter) })
+	}
 }
 
 func (n *Node) validatePeerInfo(pi *PeerInfoFrame) bool {

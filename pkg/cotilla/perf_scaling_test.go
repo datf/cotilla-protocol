@@ -523,6 +523,9 @@ func TestPerf_HyParView_NoIslandsAndSignalingReconnect(t *testing.T) {
 			}
 		}
 	drained:
+		if pass == 0 {
+			time.Sleep(20 * time.Millisecond)
+		}
 	}
 
 	// Wait for the real supervisors + HyParView + PortWebRTCSignal to heal into 1 connected P2P component
@@ -575,6 +578,11 @@ func TestPerf_HyParView_NoIslandsAndSignalingReconnect(t *testing.T) {
 	// discovery traffic drain so transport inboxes aren't saturated, then prove end-to-end
 	// encrypted reachability from reconnected node 5 into the opposite cluster.
 	supCancel()
+	for i, n := range nodes {
+		if !killed[i] {
+			n.broadcaster.CancelAll()
+		}
+	}
 	drainDeadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(drainDeadline) {
 		maxQ := 0

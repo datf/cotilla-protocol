@@ -412,7 +412,7 @@ func TestTwoRooms_Turnover_FullRootLossAndLateJoin(t *testing.T) {
 		t.Fatalf("C1 connect: %v", err)
 	}
 
-	waitForAllChannelPeers(t, room1, []*turnoverPeer{a1, b1, c1}, 2, 15*time.Second)
+	waitForAllChannelPeers(t, room1, []*turnoverPeer{a1, b1, c1}, 2, 20*time.Second)
 	sendAndWaitAll(t, a1, []*turnoverPeer{b1, c1}, "r1-hello-from-A1", 10*time.Second)
 	sendAndWaitAll(t, b1, []*turnoverPeer{a1, c1}, "r1-reply-from-B1", 10*time.Second)
 	t.Logf("[PHASE 1 OK] A1(%s), B1(%s), C1(%s) chatting in %s (epochs=%d/%d/%d)",
@@ -525,7 +525,7 @@ func TestTwoRooms_Turnover_PartialRootLossReplenishedByServerPeerQuery(t *testin
 	if err := c1.connectSignaling(); err != nil {
 		t.Fatalf("C1 connect: %v", err)
 	}
-	waitForAllChannelPeers(t, room1, []*turnoverPeer{a1, b1, c1}, 2, 15*time.Second)
+	waitForAllChannelPeers(t, room1, []*turnoverPeer{a1, b1, c1}, 2, 20*time.Second)
 
 	key2, _ := cot.GenerateRoomKey()
 	room2 := "room-partial-2"

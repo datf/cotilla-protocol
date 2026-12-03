@@ -58,8 +58,34 @@ func connectFullMesh(nodes []*Node, transports []*memoryTransport) {
 	for i := 0; i < n; i++ {
 		nodes[i].BroadcastPeerInfo()
 	}
-	// Small sleep to ensure all peer info frames settle
-	time.Sleep(50 * time.Millisecond)
+	// Wait for PeerInfo frames and any invited MLS admissions to settle (especially under -race / 2 cores).
+	hasInvited := false
+	for _, nd := range nodes {
+		nd.mu.RLock()
+		ch := nd.channelLocked(nd.RoomID)
+		if ch != nil && ch.channelInvite != nil {
+			hasInvited = true
+		}
+		nd.mu.RUnlock()
+	}
+	if hasInvited {
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			allAdmitted := true
+			for _, nd := range nodes {
+				if nd.CurrentEpoch() == 0 {
+					allAdmitted = false
+					break
+				}
+			}
+			if allAdmitted {
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+	} else {
+		time.Sleep(50 * time.Millisecond)
+	}
 }
 
 // TestMeshScaling_20PlusPeers tests a large 22-peer full mesh exchanging concurrent messages.

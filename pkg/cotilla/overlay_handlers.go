@@ -387,7 +387,13 @@ func (n *Node) handleGroupDiscover(from string, pkt *Packet, ch *ChannelState, g
 			n.dialCandidates([]PeerDescriptor{desc})
 		}
 	} else {
-		go n.BroadcastPeerInfo()
+		n.mu.RLock()
+		sendPI := ch.Kind == ChannelPrivate && !ch.IsAppDist && (ch.joinedEpoch > 0 || ch.channelInvite != nil)
+		n.mu.RUnlock()
+		if sendPI {
+			target := pkt.From
+			n.startBG(func() { n.sendPeerInfoTo(ch, target) })
+		}
 	}
 }
 

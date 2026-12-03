@@ -213,10 +213,24 @@ func (t *memoryWebRTCTransport) AcceptAnswer(peerAddr, answerSDP string) error {
 	first.mu.Unlock()
 
 	if onOpenLocal != nil {
-		go onOpenLocal(peerAddr)
+		go func() {
+			t.mu.RLock()
+			_, stillOpen := t.openPeers[peerAddr]
+			t.mu.RUnlock()
+			if stillOpen {
+				onOpenLocal(peerAddr)
+			}
+		}()
 	}
 	if onOpenRemote != nil {
-		go onOpenRemote(t.addr)
+		go func() {
+			remote.mu.RLock()
+			_, stillOpen := remote.openPeers[t.addr]
+			remote.mu.RUnlock()
+			if stillOpen {
+				onOpenRemote(t.addr)
+			}
+		}()
 	}
 	return nil
 }

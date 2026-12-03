@@ -238,6 +238,22 @@ func (n *Node) handleSyncReq(from string, req *SyncRequest) {
 	res := n.buildSyncResponseLocked(ch, from, req)
 	n.mu.RUnlock()
 
+	if len(res.Commits) > 1 || (len(res.Commits) > 0 && (len(res.Envelopes) > 0 || len(res.Offers) > 0)) {
+		for _, c := range res.Commits {
+			_ = n.sendBootstrapGroupPacket(ch, from, PortSyncRes, SyncResponse{
+				RoomID:  ch.RoomID,
+				Commits: []*EpochCommit{c},
+			})
+		}
+		if len(res.Envelopes) > 0 || len(res.Offers) > 0 {
+			_ = n.sendBootstrapGroupPacket(ch, from, PortSyncRes, SyncResponse{
+				RoomID:    ch.RoomID,
+				Envelopes: res.Envelopes,
+				Offers:    res.Offers,
+			})
+		}
+		return
+	}
 	if len(res.Envelopes) > 0 || len(res.Offers) > 0 || len(res.Commits) > 0 {
 		_ = n.sendBootstrapGroupPacket(ch, from, PortSyncRes, res)
 	}

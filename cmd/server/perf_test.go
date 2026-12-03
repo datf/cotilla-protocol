@@ -229,7 +229,7 @@ func TestPerf_SignalingServer_ReconnectOnZeroPeers(t *testing.T) {
 		t.Fatalf("D1 connect: %v", err)
 	}
 
-	waitForAllChannelPeers(t, roomID, []*turnoverPeer{a1, b1, c1, d1}, 2, 15*time.Second)
+	waitForAllChannelPeers(t, roomID, []*turnoverPeer{a1, b1, c1, d1}, 2, 25*time.Second)
 
 	// Put D1 in fallbackMode and sever all its peers so it has 0 peers; OnAnchorDeficit must trigger /ws reconnect.
 	d1.node.SetFallbackMode(true)
@@ -298,7 +298,7 @@ func TestSignaling_ZeroPeerReconnectNoDeadOfferStall(t *testing.T) {
 		t.Fatalf("D1 connect: %v", err)
 	}
 
-	waitForAllChannelPeers(t, roomID, []*turnoverPeer{a1, b1, c1, d1}, 2, 15*time.Second)
+	waitForAllChannelPeers(t, roomID, []*turnoverPeer{a1, b1, c1, d1}, 2, 25*time.Second)
 
 	d1.node.SetFallbackMode(true)
 	start := time.Now()

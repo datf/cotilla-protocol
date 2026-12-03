@@ -648,7 +648,7 @@ func (n *Node) maintainGroupQuotas() {
 	if len(n.liveNonGatewayPeers()) == 0 {
 		return
 	}
-	n.mu.RLock()
+	n.mu.Lock()
 	var need []*ChannelState
 	var needAdmit bool
 	var syncRooms []string
@@ -658,18 +658,21 @@ func (n *Node) maintainGroupQuotas() {
 			need = append(need, ch)
 		}
 		if ch.Kind == ChannelPrivate && !ch.IsAppDist && ch.evictedPeers[n.Address()] == 0 {
-			if ch.joinedEpoch == 0 {
+			if ch.channelInvite != nil && ch.joinedEpoch == 0 && (ch.lastPeerInfoAt.IsZero() || now.Sub(ch.lastPeerInfoAt) >= 2*time.Second) {
+				ch.lastPeerInfoAt = now
 				needAdmit = true
 			}
-			ch.syncMutex.Lock()
-			stale := !ch.syncActive && (ch.syncLastReqAt.IsZero() || now.Sub(ch.syncLastReqAt) >= 6*time.Second)
-			ch.syncMutex.Unlock()
-			if stale {
-				syncRooms = append(syncRooms, ch.RoomID)
+			if ch.joinedEpoch > 0 || ch.channelInvite != nil {
+				ch.syncMutex.Lock()
+				stale := !ch.syncActive && (ch.syncLastReqAt.IsZero() || now.Sub(ch.syncLastReqAt) >= 6*time.Second)
+				ch.syncMutex.Unlock()
+				if stale {
+					syncRooms = append(syncRooms, ch.RoomID)
+				}
 			}
 		}
 	}
-	n.mu.RUnlock()
+	n.mu.Unlock()
 	for _, ch := range need {
 		n.startGroupDiscovery(ch)
 	}
