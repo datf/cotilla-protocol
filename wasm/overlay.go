@@ -298,6 +298,7 @@ func jsShutdown(this js.Value, args []js.Value) any {
 	jsOnInviteResponse = js.Undefined()
 	jsOnPeerJoined = js.Undefined()
 	jsOnPeerLeft = js.Undefined()
+	jsOnPeerFailed = js.Undefined()
 	jsOnOpen = js.Undefined()
 	jsOnDMMessage = js.Undefined()
 	jsOnMemberEvicted = js.Undefined()

@@ -113,6 +113,7 @@ func register() {
 		"setOnInviteResponse":     js.FuncOf(func(this js.Value, args []js.Value) any { jsOnInviteResponse = args[0]; return nil }),
 		"setOnPeerJoined":         js.FuncOf(func(this js.Value, args []js.Value) any { jsOnPeerJoined = args[0]; return nil }),
 		"setOnPeerLeft":           js.FuncOf(func(this js.Value, args []js.Value) any { jsOnPeerLeft = args[0]; return nil }),
+		"setOnPeerFailed":         js.FuncOf(func(this js.Value, args []js.Value) any { jsOnPeerFailed = args[0]; return nil }),
 		"setOnMemberEvicted":      js.FuncOf(func(this js.Value, args []js.Value) any { jsOnMemberEvicted = args[0]; return nil }),
 		"setOnEpochCommit":        js.FuncOf(func(this js.Value, args []js.Value) any { jsOnEpochCommit = args[0]; return nil }),
 		"setOnOpen":               js.FuncOf(func(this js.Value, args []js.Value) any { jsOnOpen = args[0]; return nil }),

@@ -96,6 +96,7 @@
       let wasmModule = null;
       let pollInterval = null;
       let reconnectTimer = null;
+      let gatewayPeerAddr = null;
 
       function clearReconnectTimer() {
         if (reconnectTimer) {
@@ -112,6 +113,9 @@
           if (window.cotilla && window.cotilla.hasGatewayConn && window.cotilla.hasGatewayConn()) {
             if (window.cotilla.queryPeers) window.cotilla.queryPeers();
             return;
+          }
+          if (gatewayPeerAddr && window.cotilla && window.cotilla.closePeer) {
+            try { window.cotilla.closePeer(gatewayPeerAddr); } catch {}
           }
           connectSignaling();
         }, delayMs);
@@ -201,6 +205,16 @@
               return;
             }
             scheduleSignalingReconnect(2000);
+          });
+        }
+
+        if (window.cotilla.setOnPeerFailed) {
+          window.cotilla.setOnPeerFailed((addr) => {
+            console.debug("[bootstrap] peer failed:", addr);
+            if (downloadedBundle || !addr || addr !== gatewayPeerAddr || ws) return;
+            if (window.cotilla && window.cotilla.hasGatewayConn && window.cotilla.hasGatewayConn()) return;
+            clearReconnectTimer();
+            scheduleSignalingReconnect(1000);
           });
         }
 
@@ -323,6 +337,7 @@
               console.debug("[bootstrap] dropped unverified offer from", msg.peer);
               return;
             }
+            gatewayPeerAddr = msg.peer;
             if (window.cotilla.addGatewayPeer) {
               window.cotilla.addGatewayPeer(msg.peer);
             }
@@ -345,7 +360,7 @@
             wsIntentionalClose = true;
             try { ws.close(); } catch {}
             ws = null;
-            scheduleSignalingReconnect(8000);
+            scheduleSignalingReconnect(30000);
             return;
           }
         };

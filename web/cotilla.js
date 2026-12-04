@@ -602,6 +602,29 @@
         }
       });
 
+      if (wasm.setOnPeerFailed) {
+        wasm.setOnPeerFailed((addr) => {
+          if (addr && addr === this.gatewayPeerAddr && this.overlayPeers.size === 0 && !this.ws && this.roomID && !this.isEvicted) {
+            if (this.reconnectTimer) {
+              clearTimeout(this.reconnectTimer);
+              this.reconnectTimer = null;
+            }
+            this._emit("status", { online: false, text: "reconnecting..." });
+            this.reconnectTimer = setTimeout(() => {
+              this.reconnectTimer = null;
+              const curWasm = this._wasm();
+              if (curWasm && curWasm.hasGatewayConn && curWasm.hasGatewayConn()) {
+                if (curWasm.queryPeers) curWasm.queryPeers();
+                return;
+              }
+              if (this.overlayPeers.size === 0 && !this.ws && this.roomID && !this.isEvicted) {
+                this.connectSignaling();
+              }
+            }, 1000);
+          }
+        });
+      }
+
       if (wasm.setOnMemberEvicted) {
         wasm.setOnMemberEvicted((evictedPeer, evictor, reason, epochID) => {
           const selfEvicted = !!(this.me && evictedPeer === this.me.address);
@@ -786,9 +809,12 @@
                 return;
               }
               if (this.overlayPeers.size === 0 && !this.ws && this.roomID && !this.isEvicted) {
+                if (this.gatewayPeerAddr && wasm && wasm.closePeer) {
+                  try { wasm.closePeer(this.gatewayPeerAddr); } catch {}
+                }
                 this.connectSignaling();
               }
-            }, 8000);
+            }, 30000);
           }
           return;
         }
@@ -824,6 +850,7 @@
             console.warn("dropped unauthenticated or invalid signaling offer from", msg.peer);
             return;
           }
+          this.gatewayPeerAddr = msg.peer;
           if (wasm.addGatewayPeer) {
             wasm.addGatewayPeer(msg.peer);
           }
@@ -833,9 +860,14 @@
               wasm.setICEServers(JSON.stringify(msg.ice_servers));
             }
           }
-          const rawAnswerSDP = await wasm.acceptOffer(msg.peer, msg.sdp);
-          const answerMsg = parseCotillaJSON(wasm.signSignaling("answer", msg.peer, rawAnswerSDP));
-          this._wsSend(ws, answerMsg);
+          try {
+            const rawAnswerSDP = await wasm.acceptOffer(msg.peer, msg.sdp);
+            const answerMsg = parseCotillaJSON(wasm.signSignaling("answer", msg.peer, rawAnswerSDP));
+            this._wsSend(ws, answerMsg);
+          } catch (err) {
+            console.warn("failed to accept signaling offer from", msg.peer, err);
+            try { ws.close(); } catch {}
+          }
           return;
         }
 

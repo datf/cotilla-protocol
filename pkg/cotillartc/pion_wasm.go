@@ -21,9 +21,10 @@ type PionTransport struct {
 	closed bool
 	conns  map[string]*peerConn
 
-	onData  func(from string, data []byte)
-	onOpen  func(addr string)
-	onClose func(addr string)
+	onData        func(from string, data []byte)
+	onOpen        func(addr string)
+	onClose       func(addr string)
+	onStateChange func(addr string, state string)
 }
 
 type peerConn struct {
@@ -156,6 +157,14 @@ func (t *PionTransport) OnOpen(f func(addr string)) {
 func (t *PionTransport) OnClose(f func(addr string)) {
 	t.mu.Lock()
 	t.onClose = f
+	t.mu.Unlock()
+}
+
+// OnStateChange registers a callback fired when a peer's RTCPeerConnection state changes
+// (including "failed" before the DataChannel ever opens).
+func (t *PionTransport) OnStateChange(f func(addr string, state string)) {
+	t.mu.Lock()
+	t.onStateChange = f
 	t.mu.Unlock()
 }
 
@@ -300,6 +309,7 @@ func (t *PionTransport) newPC(addr string, replaceExisting bool, remoteOffer str
 			delete(t.conns, addr)
 		}
 		onClose := t.onClose
+		onStateChange := t.onStateChange
 		t.mu.Unlock()
 
 		if failedOrClosed {
@@ -309,6 +319,9 @@ func (t *PionTransport) newPC(addr string, replaceExisting bool, remoteOffer str
 			if onClose != nil {
 				go onClose(addr)
 			}
+		}
+		if onStateChange != nil {
+			go onStateChange(addr, state)
 		}
 		return js.Undefined()
 	})
@@ -333,10 +346,14 @@ func (t *PionTransport) newPC(addr string, replaceExisting bool, remoteOffer str
 				c.open = false
 				delete(t.conns, addr)
 				onClose := t.onClose
+				onStateChange := t.onStateChange
 				t.mu.Unlock()
 				c.signalClosed()
 				if wasOpen && onClose != nil {
 					go onClose(addr)
+				}
+				if onStateChange != nil {
+					go onStateChange(addr, "failed")
 				}
 				return js.Undefined()
 			}

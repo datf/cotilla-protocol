@@ -33,6 +33,7 @@ var (
 	jsOnInviteResponse     js.Value
 	jsOnPeerJoined         js.Value
 	jsOnPeerLeft           js.Value
+	jsOnPeerFailed         js.Value
 	jsOnOpen               js.Value
 	jsOnDMMessage          js.Value
 	jsOnMemberEvicted      js.Value
@@ -254,6 +255,11 @@ func ensureTransport(stunURLs []string) {
 		}
 		if jsOnPeerLeft.Type() == js.TypeFunction {
 			jsOnPeerLeft.Invoke(addr)
+		}
+	})
+	pion.OnStateChange(func(addr string, state string) {
+		if state == "failed" && jsOnPeerFailed.Type() == js.TypeFunction {
+			jsOnPeerFailed.Invoke(addr, state)
 		}
 	})
 }
