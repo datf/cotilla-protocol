@@ -232,6 +232,13 @@ func jsHasGatewayConn(this js.Value, args []js.Value) any {
 	return false
 }
 
+func jsHasPendingPeer(this js.Value, args []js.Value) any {
+	if pion == nil || len(args) < 1 {
+		return false
+	}
+	return pion.HasActiveOrPending(args[0].String())
+}
+
 func jsQueryPeers(this js.Value, args []js.Value) any {
 	if node == nil {
 		return false

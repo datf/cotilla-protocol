@@ -288,6 +288,7 @@
 
       function connectSignaling() {
         if (downloadedBundle) return;
+        if (gatewayPeerAddr && window.cotilla && window.cotilla.hasPendingPeer && window.cotilla.hasPendingPeer(gatewayPeerAddr)) return;
         clearReconnectTimer();
 
         const signalingProtocol = window.location.protocol === "https:" ? "wss:" : "ws:";

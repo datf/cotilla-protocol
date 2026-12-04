@@ -757,6 +757,9 @@
         if (wasm.queryPeers) wasm.queryPeers();
         return;
       }
+      if (this.gatewayPeerAddr && wasm && wasm.hasPendingPeer && wasm.hasPendingPeer(this.gatewayPeerAddr)) {
+        return;
+      }
       const WSCtor = this.config.WebSocket || rootScope.WebSocket;
       if (!WSCtor) {
         throw new Error("WebSocket implementation unavailable");

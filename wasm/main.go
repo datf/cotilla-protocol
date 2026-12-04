@@ -41,6 +41,7 @@ func register() {
 		"addGatewayPeer":    js.FuncOf(jsAddGatewayPeer),
 		"isGatewayPeer":     js.FuncOf(jsIsGatewayPeer),
 		"hasGatewayConn":    js.FuncOf(jsHasGatewayConn),
+		"hasPendingPeer":    js.FuncOf(jsHasPendingPeer),
 		"queryPeers":        js.FuncOf(jsQueryPeers),
 		"networkStatus":     js.FuncOf(jsNetworkStatus),
 		"addAnchorPeer":     js.FuncOf(jsAddAnchorPeer),
