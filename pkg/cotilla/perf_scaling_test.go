@@ -739,7 +739,7 @@ func TestPerf_MaxHopsAndScaleCapacity(t *testing.T) {
 			heapStart := perfcheck.TakeHeapSnapshot()
 
 			cfg := DefaultConfig()
-			cfg.GossipFanout = 6
+			cfg.GossipFanout = 7
 			cfg.PrivateGroupTTL = 6
 			// Expander graph below has diameter <= 5 at 300 nodes; use 6-hop group TTL without triggering
 			// 300 concurrent PortGroupDiscover expanding-ring floods during topology setup.
