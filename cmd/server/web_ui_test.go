@@ -874,7 +874,18 @@ func TestWebSFrameWorker_RFC9605_WireCompatibilityAndReplay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	dmCT0, err := cot.SFrameEncryptFrame(dmBundle.Receivers[0], 0, []byte("go-dm-frame-0"))
+	dmFrame := []byte("go-dm-frame-0")
+	dmKR := cot.NewSFrameKeyring()
+	if err := dmKR.InstallBundle(&cot.SFrameKeyBundle{
+		ScopeID:   "dm-worker-1",
+		Epoch:     0,
+		LeafIndex: -1,
+		Sender:    dmBundle.Receivers[0],
+		Receivers: []cot.SFrameKeyEntry{dmBundle.Receivers[0]},
+	}, 0); err != nil {
+		t.Fatal(err)
+	}
+	dmCT0, err := dmKR.EncryptWithPrefix(dmFrame, cot.VP8UnencryptedHeaderLen(dmFrame))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1037,7 +1048,7 @@ vm.runInContext(workerCode, vm.createContext(selfCtx), { filename: "sframe-worke
 	}, 0); err != nil {
 		t.Fatal(err)
 	}
-	pt, kid, err := kr.Decrypt(workerCT, idA.Address())
+	pt, kid, err := kr.DecryptWithPrefix(workerCT, cot.VP8UnencryptedHeaderLen(workerCT), idA.Address())
 	if err != nil {
 		t.Fatalf("Go SFrameKeyring failed to decrypt JS WebCrypto SFrame frame: %v", err)
 	}

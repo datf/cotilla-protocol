@@ -1,5 +1,30 @@
-FROM docker.io/library/alpine:latest
-RUN apk add --no-cache ca-certificates
-COPY bin/cotilla-fyne-headless /usr/local/bin/cotilla-fyne-headless
+FROM docker.io/library/golang:alpine AS builder
+ENV GOTOOLCHAIN=auto
+RUN apk add --no-cache \
+    build-base \
+    pkgconf \
+    linux-headers \
+    libvpx-dev \
+    opus-dev \
+    pipewire-dev
+
+WORKDIR /src
+COPY go.mod go.sum ./
+COPY tools/fyne.work ./tools/fyne.work
+COPY fyne/go.mod fyne/go.sum ./fyne/
+COPY pkg ./pkg
+COPY internal ./internal
+COPY fyne ./fyne
+
+RUN GOWORK=/src/tools/fyne.work CGO_ENABLED=1 CGO_CFLAGS_ALLOW="-fno-strict-overflow" \
+    go -C /src/fyne build -trimpath -o /out/cotilla-fyne-headless ./cmd/headless
+
+FROM docker.io/library/alpine:3.24
+RUN apk add --no-cache \
+    ca-certificates \
+    libvpx \
+    opus \
+    pipewire-libs
+COPY --from=builder /out/cotilla-fyne-headless /usr/local/bin/cotilla-fyne-headless
 EXPOSE 8080
 ENTRYPOINT ["/usr/local/bin/cotilla-fyne-headless"]

@@ -276,7 +276,7 @@ async function clickButtonByTitle(page, titleSubstring) {
 }
 
 async function sendSvelteChat(page, text) {
-  const inputSel = 'input[type="text"][placeholder*="encrypted message"], input[type="text"][placeholder*="private message"]';
+  const inputSel = 'textarea#chat-composer-input, textarea[placeholder*="encrypted message"], textarea[placeholder*="private message"]';
   await page.waitForSelector(inputSel, { visible: true, timeout: 10000 });
   await page.type(inputSel, text);
   await page.click('button[title="Send message"]');
@@ -449,7 +449,37 @@ async function runSvelteE2E() {
     ]);
     await sendSvelteChat(p2, msg2);
     await Promise.all([waitSvelteMessage(p1, msg2), waitSvelteMessage(p3, msg2)]);
-    logPass("3-peer bidirectional encrypted chat verified.");
+
+    // Multi-line composer check: Shift+Enter adds newline without sending; plain Enter sends; bubble preserves line breaks.
+    const multiLineA = `MultiLine-A-${Date.now()}`;
+    const multiLineB = `MultiLine-B-${Date.now()}`;
+    const expectedMulti = `${multiLineA}\n${multiLineB}`;
+    const composerSel = 'textarea#chat-composer-input';
+    await p1.waitForSelector(composerSel, { visible: true, timeout: 10000 });
+    await p1.focus(composerSel);
+    await p1.type(composerSel, multiLineA);
+    await p1.keyboard.down("Shift");
+    await p1.keyboard.press("Enter");
+    await p1.keyboard.up("Shift");
+    await p1.type(composerSel, multiLineB);
+    const draftVal = await p1.$eval(composerSel, (el) => el.value);
+    if (draftVal !== expectedMulti) {
+      logFail(`Shift+Enter did not insert newline in Svelte composer: got ${JSON.stringify(draftVal)}, want ${JSON.stringify(expectedMulti)}`);
+    }
+    await p1.keyboard.press("Enter");
+    await Promise.all([
+      waitSvelteMessage(p2, expectedMulti, 15000, obs2, "Svelte-P2"),
+      waitSvelteMessage(p3, expectedMulti, 15000, obs3, "Svelte-P3"),
+    ]);
+    const preWrapOk = await p2.evaluate((expected) => {
+      const nodes = Array.from(document.querySelectorAll("main div"));
+      const bubble = nodes.find((el) => (el.textContent || "").trim() === expected);
+      return !!bubble && getComputedStyle(bubble).whiteSpace === "pre-wrap";
+    }, expectedMulti);
+    if (!preWrapOk) {
+      logFail("Multi-line message bubble on Svelte-P2 did not render with white-space: pre-wrap");
+    }
+    logPass("3-peer bidirectional encrypted chat & Shift+Enter multi-line composer verified.");
 
     // Unique-seed attachment upload on P1 -> On-demand download on P2
     const attachPath = makeUniqueAttachmentFile("svelte-e2e-doc.bin", 128 * 1024, 73);

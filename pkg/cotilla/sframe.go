@@ -572,8 +572,34 @@ func (kr *SFrameKeyring) Clear() {
 	}
 }
 
+// VP8UnencryptedHeaderLen returns the RFC 6386 §9.1 uncompressed VP8 payload header
+// length to leave in cleartext (authenticated via SFrame AAD) so WebRTC RTP depacketizers
+// accurately classify keyframes and dimensions pre-transform:
+//   - 10 bytes for VP8 keyframes (bit 0 == 0 && sync bytes 0x9d 0x01 0x2a)
+//   - 3 bytes for VP8 delta frames (and any non-keyframe >= 3 bytes)
+//   - 0 bytes for frames shorter than 3 bytes
+func VP8UnencryptedHeaderLen(frame []byte) int {
+	if len(frame) < 3 {
+		return 0
+	}
+	if frame[0]&0x01 == 0 && len(frame) >= 10 &&
+		frame[3] == 0x9d && frame[4] == 0x01 && frame[5] == 0x2a {
+		return 10
+	}
+	return 3
+}
+
 // Encrypt encrypts plaintext under the current sender key with a strictly increasing counter.
 func (kr *SFrameKeyring) Encrypt(plaintext []byte) ([]byte, error) {
+	return kr.EncryptWithPrefix(plaintext, 0)
+}
+
+// EncryptWithPrefix leaves plaintext[:prefixLen] in cleartext, authenticates
+// plaintext[:prefixLen] || SFrameHeader as AEAD AAD, and encrypts plaintext[prefixLen:].
+func (kr *SFrameKeyring) EncryptWithPrefix(plaintext []byte, prefixLen int) ([]byte, error) {
+	if prefixLen < 0 || prefixLen > len(plaintext) {
+		return nil, ErrSFrameInvalidHeader
+	}
 	kr.mu.Lock()
 	if !kr.txSet || kr.txAEAD == nil {
 		kr.mu.Unlock()
@@ -587,18 +613,30 @@ func (kr *SFrameKeyring) Encrypt(plaintext []byte) ([]byte, error) {
 
 	hdr := EncodeSFrameHeader(entry.KID, ctr)
 	nonce := computeSFrameNonce(entry.Salt, ctr)
-	out := make([]byte, len(hdr), len(hdr)+len(plaintext)+aead.Overhead())
-	copy(out, hdr)
-	return aead.Seal(out, nonce[:], plaintext, hdr), nil
+	aadLen := prefixLen + len(hdr)
+	out := make([]byte, aadLen, aadLen+len(plaintext)-prefixLen+aead.Overhead())
+	copy(out, plaintext[:prefixLen])
+	copy(out[prefixLen:], hdr)
+	return aead.Seal(out, nonce[:], plaintext[prefixLen:], out[:aadLen]), nil
 }
 
 // Decrypt authenticates and decrypts an SFrame frame, validating peer ownership and counter replay bounds.
 // If expectedFrom is non-empty, the matching KID's leaf address must match expectedFrom.
 func (kr *SFrameKeyring) Decrypt(frame []byte, expectedFrom string) ([]byte, uint64, error) {
-	kid, ctr, hdrLen, err := DecodeSFrameHeader(frame)
+	return kr.DecryptWithPrefix(frame, 0, expectedFrom)
+}
+
+// DecryptWithPrefix authenticates frame[:prefixLen] || SFrameHeader as AAD, decrypts
+// the remaining ciphertext, and reassembles frame[:prefixLen] || plaintext.
+func (kr *SFrameKeyring) DecryptWithPrefix(frame []byte, prefixLen int, expectedFrom string) ([]byte, uint64, error) {
+	if prefixLen < 0 || prefixLen >= len(frame) {
+		return nil, 0, ErrSFrameInvalidHeader
+	}
+	kid, ctr, hdrLen, err := DecodeSFrameHeader(frame[prefixLen:])
 	if err != nil {
 		return nil, 0, err
 	}
+	aadLen := prefixLen + hdrLen
 	now := time.Now()
 
 	kr.mu.Lock()
@@ -626,7 +664,7 @@ func (kr *SFrameKeyring) Decrypt(frame []byte, expectedFrom string) ([]byte, uin
 	kr.mu.Unlock()
 
 	nonce := computeSFrameNonce(salt, ctr)
-	plaintext, err := aead.Open(nil, nonce[:], frame[hdrLen:], frame[:hdrLen])
+	body, err := aead.Open(nil, nonce[:], frame[aadLen:], frame[:aadLen])
 	if err != nil {
 		return nil, kid, ErrSFrameAuthFailed
 	}
@@ -637,6 +675,12 @@ func (kr *SFrameKeyring) Decrypt(frame []byte, expectedFrom string) ([]byte, uin
 	}
 	kr.mu.Unlock()
 
+	if prefixLen == 0 {
+		return body, kid, nil
+	}
+	plaintext := make([]byte, prefixLen+len(body))
+	copy(plaintext, frame[:prefixLen])
+	copy(plaintext[prefixLen:], body)
 	return plaintext, kid, nil
 }
 

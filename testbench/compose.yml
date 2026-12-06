@@ -88,6 +88,7 @@ services:
       - CLIENT_NAME=fyne-alice
       - SIGNALING_URL=ws://signaling:8080/ws
       - STUN_URLS=
+      - REAL_CODECS=1
       - PORT=8080
     ports:
       - "18091:8080"
@@ -103,6 +104,7 @@ services:
       - CLIENT_NAME=fyne-bob
       - SIGNALING_URL=ws://signaling:8080/ws
       - STUN_URLS=
+      - REAL_CODECS=1
       - PORT=8080
     ports:
       - "18092:8080"
@@ -118,6 +120,7 @@ services:
       - CLIENT_NAME=fyne-charlie
       - SIGNALING_URL=ws://signaling:8080/ws
       - STUN_URLS=
+      - REAL_CODECS=1
       - PORT=8080
     ports:
       - "18093:8080"
@@ -133,6 +136,7 @@ services:
       - CLIENT_NAME=fyne-dave
       - SIGNALING_URL=ws://signaling:8080/ws
       - STUN_URLS=
+      - REAL_CODECS=1
       - PORT=8080
     ports:
       - "18094:8080"

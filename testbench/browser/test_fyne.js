@@ -203,7 +203,7 @@ async function clickButtonByTitle(page, sub) {
 }
 
 async function sendSvelteChat(page, text) {
-  const sel = 'input[type="text"][placeholder*="encrypted message"], input[type="text"][placeholder*="private message"]';
+  const sel = 'textarea#chat-composer-input, textarea[placeholder*="encrypted message"], textarea[placeholder*="private message"]';
   await page.waitForSelector(sel, { visible: true, timeout: 10000 });
   await page.type(sel, text);
   await page.click('button[title="Send message"]');
@@ -416,10 +416,17 @@ async function runFyneMixedMeshE2E() {
 
     // =========================================================================
     // CASE 3: 6-Client Mixed-Mesh SFrame A/V Call (3 Svelte + 3 Fyne)
+    //   + Real libvpx VP8 Native->Web decode past SFrame ctr >= 256
+    //   + Camera-off frame cleanup on native Fyne
+    //   + Multi-room room_peers isolation (Fyne-Dave in unrelated Room B)
     // =========================================================================
-    logStep("3/5", "Testing 6-client mixed-mesh SFrame A/V call (3 Svelte + 3 Fyne)...");
+    logStep("3/5", "Testing 6-client mixed-mesh SFrame A/V call (3 Svelte + 3 Fyne), VP8 ctr>=256 decode, camera-off & room_peers isolation...");
+    // Have Fyne-Dave create an unrelated Room B on the same signaling overlay.
+    await postJSON(`${FYNE_DAVE_URL}/room/create`, {});
+    await waitUntil(async () => (await fetchJSON(`${FYNE_DAVE_URL}/status`)).connected === true, 15000, "Fyne-Dave connected in unrelated Room B");
+
     await Promise.all([
-      postJSON(`${FYNE_ALICE_URL}/call/join`, { audio: true, video: false, auto_capture: true }),
+      postJSON(`${FYNE_ALICE_URL}/call/join`, { audio: true, video: true, auto_capture: true }),
       postJSON(`${FYNE_BOB_URL}/call/join`, { audio: true, video: false, auto_capture: true }),
       postJSON(`${FYNE_CHARLIE_URL}/call/join`, { audio: true, video: false, auto_capture: true }),
     ]);
@@ -436,29 +443,72 @@ async function runFyneMixedMeshE2E() {
     ]);
     await clickButtonByTitle(p1, "Turn On Camera");
 
+    const fyneAliceAddr = addrs1["Fyne-Alice"];
     await waitUntil(
       async () => {
-        const [fA, fB, fC, w1, w2, w3] = await Promise.all([
+        const [fA, fB, fC, w1, w2, w3, v1, v2, v3] = await Promise.all([
           fetchJSON(`${FYNE_ALICE_URL}/call/stats`),
           fetchJSON(`${FYNE_BOB_URL}/call/stats`),
           fetchJSON(`${FYNE_CHARLIE_URL}/call/stats`),
           p1.evaluate(() => window.cotillaClient.getCallStats()),
           p2.evaluate(() => window.cotillaClient.getCallStats()),
           p3.evaluate(() => window.cotillaClient.getCallStats()),
+          p1.evaluate(() => Array.from(document.querySelectorAll("video")).some((v) => v.videoWidth > 0 && v.videoHeight > 0 && v.readyState >= 2)),
+          p2.evaluate(() => Array.from(document.querySelectorAll("video")).some((v) => v.videoWidth > 0 && v.videoHeight > 0 && v.readyState >= 2)),
+          p3.evaluate(() => Array.from(document.querySelectorAll("video")).some((v) => v.videoWidth > 0 && v.videoHeight > 0 && v.readyState >= 2)),
         ]);
         const fyneOk = (st) =>
           st.channel_call_peers?.length >= 5 &&
           st.stats?.decrypted_audio > 0 &&
           st.stats?.decrypted_video > 0 &&
           st.stats?.rejected === 0;
-        const webOk = (s) =>
-          s && s.secondaryPeerCount >= 5 && s.sframe.decryptedAudio > 0 && s.sframe.pipeErrors === 0 && s.sframe.rejected === 0;
-        return fyneOk(fA) && fyneOk(fB) && fyneOk(fC) && webOk(w1) && webOk(w2) && webOk(w3);
+        const aliceTxCtr = (fA.stats?.encrypted_audio || 0) + (fA.stats?.encrypted_video || 0);
+        const webOk = (s, hasVideoEl) => {
+          const fromAlice = (s?.peers || []).find((p) => p.peerAddr === fyneAliceAddr);
+          return (
+            s &&
+            s.secondaryPeerCount >= 5 &&
+            s.sframe.decryptedAudio > 0 &&
+            s.sframe.decryptedVideo > 0 &&
+            s.sframe.pipeErrors === 0 &&
+            s.sframe.rejected === 0 &&
+            (fromAlice?.framesDecoded || 0) > 0 &&
+            hasVideoEl
+          );
+        };
+        return aliceTxCtr > 260 && fyneOk(fA) && fyneOk(fB) && fyneOk(fC) && webOk(w1, v1) && webOk(w2, v2) && webOk(w3, v3);
       },
-      30000,
-      "6-client Svelte + Fyne SFrame A/V call convergence"
+      35000,
+      "6-client Svelte + Fyne SFrame A/V call convergence + VP8 decode past ctr >= 256"
     );
-    logPass("6-client mixed-mesh SFrame A/V call verified across 3 Svelte + 3 Fyne (0 pipeErrors, 0 rejected).");
+    logPass("6-client mixed-mesh SFrame A/V call & real libvpx VP8 Native->Chrome decode past ctr>=256 verified (0 pipeErrors, 0 rejected).");
+
+    // Verify camera-off cleanup on Fyne-Alice when Svelte-1 turns off its camera.
+    await clickButtonByTitle(p1, "Turn Off Camera");
+    await waitUntil(
+      async () => {
+        const parts = await fetchJSON(`${FYNE_ALICE_URL}/call/participants`);
+        const p1Part = parts.find((p) => p.peer_addr === p1Addr);
+        return p1Part && p1Part.has_video === false && p1Part.has_frame === false;
+      },
+      10000,
+      "Fyne-Alice clears Svelte-1 video frame after camera off"
+    );
+    logPass("Camera-off frame cleanup verified on Fyne-Alice (has_video=false, has_frame=false).");
+
+    // Verify multi-room room_peers isolation: Fyne-Dave (in Room B) must NOT appear in Room A room_peers.
+    const daveAddr = addrs1["Fyne-Dave"];
+    const [stA, stB, stC] = await Promise.all([
+      fetchJSON(`${FYNE_ALICE_URL}/status`),
+      fetchJSON(`${FYNE_BOB_URL}/status`),
+      fetchJSON(`${FYNE_CHARLIE_URL}/status`),
+    ]);
+    for (const [label, st] of [["Fyne-Alice", stA], ["Fyne-Bob", stB], ["Fyne-Charlie", stC]]) {
+      if ((st.room_peers || []).includes(daveAddr)) {
+        logFail(`Multi-room isolation violation: ${label} room_peers contains Fyne-Dave (${daveAddr}) from Room B!`);
+      }
+    }
+    logPass("Multi-room room_peers isolation verified (Fyne-Dave in Room B excluded from Room A peers).");
 
     await Promise.all([
       postJSON(`${FYNE_ALICE_URL}/call/leave`, { clear_frames: true }),

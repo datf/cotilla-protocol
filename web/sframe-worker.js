@@ -339,6 +339,20 @@ function handlePurgeScope(msg) {
   }
 }
 
+function vp8UnencryptedHeaderLen(frame) {
+  if (!frame || frame.byteLength < 3) return 0;
+  if (
+    (frame[0] & 0x01) === 0 &&
+    frame.byteLength >= 10 &&
+    frame[3] === 0x9d &&
+    frame[4] === 0x01 &&
+    frame[5] === 0x2a
+  ) {
+    return 10;
+  }
+  return 3;
+}
+
 async function encryptTransformFrame(scopeID, mediaKind, encodedFrame, controller) {
   if (!encodedFrame || !encodedFrame.data || encodedFrame.data.byteLength === 0) {
     return;
@@ -359,18 +373,24 @@ async function encryptTransformFrame(scopeID, mediaKind, encodedFrame, controlle
   const cryptoKey = tx.cryptoKey;
 
   try {
+    const plaintext = new Uint8Array(encodedFrame.data);
+    const prefixLen = mediaKind === "video" ? vp8UnencryptedHeaderLen(plaintext) : 0;
     const hdr = encodeSFrameHeader(kid, ctr);
     const nonce = computeNonce(salt, ctr);
-    const plaintext = new Uint8Array(encodedFrame.data);
+
+    const aad = new Uint8Array(prefixLen + hdr.length);
+    if (prefixLen > 0) aad.set(plaintext.subarray(0, prefixLen), 0);
+    aad.set(hdr, prefixLen);
+
     const sealed = await requireSubtleCrypto().encrypt(
-      { name: "AES-GCM", iv: nonce, additionalData: hdr, tagLength: 128 },
+      { name: "AES-GCM", iv: nonce, additionalData: aad, tagLength: 128 },
       cryptoKey,
-      plaintext
+      plaintext.subarray(prefixLen)
     );
 
-    const out = new Uint8Array(hdr.length + sealed.byteLength);
-    out.set(hdr, 0);
-    out.set(new Uint8Array(sealed), hdr.length);
+    const out = new Uint8Array(aad.length + sealed.byteLength);
+    out.set(aad, 0);
+    out.set(new Uint8Array(sealed), aad.length);
     encodedFrame.data = out.buffer;
 
     if (mediaKind === "audio") {
@@ -390,7 +410,13 @@ async function decryptTransformFrame(scopeID, peerAddr, mediaKind, encodedFrame,
     return;
   }
   const frameBytes = new Uint8Array(encodedFrame.data);
-  const parsed = decodeSFrameHeader(frameBytes);
+  const prefixLen = mediaKind === "video" ? vp8UnencryptedHeaderLen(frameBytes) : 0;
+  if (prefixLen >= frameBytes.byteLength) {
+    stats.rejected++;
+    stats.rejectReasons.badHeader++;
+    return;
+  }
+  const parsed = decodeSFrameHeader(frameBytes.subarray(prefixLen));
   if (!parsed) {
     stats.rejected++;
     stats.rejectReasons.badHeader++;
@@ -430,10 +456,11 @@ async function decryptTransformFrame(scopeID, peerAddr, mediaKind, encodedFrame,
   rx.pending.add(parsed.ctr);
   try {
     const nonce = computeNonce(rx.salt, parsed.ctr);
-    const hdr = frameBytes.subarray(0, parsed.headerLen);
-    const ct = frameBytes.subarray(parsed.headerLen);
+    const aadLen = prefixLen + parsed.headerLen;
+    const aad = frameBytes.subarray(0, aadLen);
+    const ct = frameBytes.subarray(aadLen);
     const ptBuf = await requireSubtleCrypto().decrypt(
-      { name: "AES-GCM", iv: nonce, additionalData: hdr, tagLength: 128 },
+      { name: "AES-GCM", iv: nonce, additionalData: aad, tagLength: 128 },
       rx.cryptoKey,
       ct
     );
@@ -451,7 +478,14 @@ async function decryptTransformFrame(scopeID, peerAddr, mediaKind, encodedFrame,
     }
     recordReplay(rx, parsed.ctr);
 
-    encodedFrame.data = ptBuf;
+    if (prefixLen > 0) {
+      const full = new Uint8Array(prefixLen + ptBuf.byteLength);
+      full.set(frameBytes.subarray(0, prefixLen), 0);
+      full.set(new Uint8Array(ptBuf), prefixLen);
+      encodedFrame.data = full.buffer;
+    } else {
+      encodedFrame.data = ptBuf;
+    }
     if (mediaKind === "audio") {
       stats.decryptedAudio++;
     } else {

@@ -20,7 +20,6 @@ bin:
 	CGO_ENABLED=0 go build -o bin/cotilla-server ../cmd/server
 	CGO_ENABLED=0 go build -o bin/cotilla-test-client ./client
 	CGO_ENABLED=0 go build -o bin/cotilla-seeder ../cmd/seeder
-	GOWORK=$(CURDIR)/../tools/fyne.work CGO_ENABLED=0 go -C ../fyne build -trimpath -o ../testbench/bin/cotilla-fyne-headless ./cmd/headless
 	go build -o bin/runner ./runner
 	go build -o bin/runner-fyne ./runner-fyne
 
@@ -28,7 +27,7 @@ build: bin
 	$(PODMAN) build -t cotilla-server:testbench -f Containerfile.server .
 	$(PODMAN) build -t cotilla-client:testbench -f Containerfile.client .
 	$(PODMAN) build -t cotilla-seeder:testbench -f Containerfile.seeder .
-	$(PODMAN) build -t cotilla-fyne:testbench -f Containerfile.fyne .
+	$(PODMAN) build -t cotilla-fyne:testbench -f Containerfile.fyne ..
 	$(PODMAN) build -t cotilla-browser:testbench -f Containerfile.browser .
 
 up: build

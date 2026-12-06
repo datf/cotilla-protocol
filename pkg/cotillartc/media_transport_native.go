@@ -11,6 +11,7 @@ import (
 	"time"
 
 	cot "github.com/datf/cotilla-protocol/pkg/cotilla"
+	"github.com/pion/rtcp"
 	"github.com/pion/rtp/codecs"
 	"github.com/pion/webrtc/v4"
 	"github.com/pion/webrtc/v4/pkg/media"
@@ -244,9 +245,9 @@ func (t *CallMediaTransport) newCallPC(scopeID, peerAddr string) (*callPeerConn,
 		videoSender: videoSender,
 	}
 
-	// Drain sender RTCP so feedback packets don't block internal buffers.
-	go drainSenderRTCP(audioSender, c.stopCh)
-	go drainSenderRTCP(videoSender, c.stopCh)
+	// Drain sender RTCP so feedback packets don't block internal buffers; forward video PLI/FIR.
+	go drainSenderRTCP(audioSender, c.stopCh, nil)
+	go drainSenderRTCP(videoSender, c.stopCh, func() { t.requestKeyFrame(scopeID) })
 
 	key := callPeerKey{ScopeID: scopeID, PeerAddr: peerAddr}
 	t.mu.Lock()
@@ -268,6 +269,9 @@ func (t *CallMediaTransport) newCallPC(scopeID, peerAddr string) (*callPeerConn,
 		}
 		t.mu.Unlock()
 
+		if state == webrtc.PeerConnectionStateConnected {
+			t.requestKeyFrame(scopeID)
+		}
 		if cb != nil {
 			cb(scopeID, peerAddr, state)
 		}
@@ -280,7 +284,7 @@ func (t *CallMediaTransport) newCallPC(scopeID, peerAddr string) (*callPeerConn,
 	return c, nil
 }
 
-func drainSenderRTCP(sender *webrtc.RTPSender, stopCh <-chan struct{}) {
+func drainSenderRTCP(sender *webrtc.RTPSender, stopCh <-chan struct{}, onPLI func()) {
 	if sender == nil {
 		return
 	}
@@ -291,8 +295,20 @@ func drainSenderRTCP(sender *webrtc.RTPSender, stopCh <-chan struct{}) {
 			return
 		default:
 		}
-		if _, _, err := sender.Read(rtcpBuf); err != nil {
+		n, _, err := sender.Read(rtcpBuf)
+		if err != nil {
 			return
+		}
+		if onPLI == nil || n == 0 {
+			continue
+		}
+		if pkts, err := rtcp.Unmarshal(rtcpBuf[:n]); err == nil {
+			for _, pkt := range pkts {
+				switch pkt.(type) {
+				case *rtcp.PictureLossIndication, *rtcp.FullIntraRequest:
+					onPLI()
+				}
+			}
 		}
 	}
 }
@@ -363,7 +379,11 @@ func (t *CallMediaTransport) readRemoteTrack(scopeID, peerAddr string, sc *callS
 			encryptedFrame = vp8Buf
 		}
 
-		plaintext, kid, decErr := sc.keyring.Decrypt(encryptedFrame, peerAddr)
+		prefixLen := 0
+		if kind == MediaKindVideo {
+			prefixLen = cot.VP8UnencryptedHeaderLen(encryptedFrame)
+		}
+		plaintext, kid, decErr := sc.keyring.DecryptWithPrefix(encryptedFrame, prefixLen, peerAddr)
 		if decErr != nil {
 			t.rejected.Add(1)
 			continue
@@ -547,7 +567,8 @@ func (t *CallMediaTransport) WriteVideoFrame(scopeID string, vp8Frame []byte, du
 	if sc == nil {
 		return cot.ErrSFrameMissingKey
 	}
-	ct, err := sc.keyring.Encrypt(vp8Frame)
+	prefixLen := cot.VP8UnencryptedHeaderLen(vp8Frame)
+	ct, err := sc.keyring.EncryptWithPrefix(vp8Frame, prefixLen)
 	if err != nil {
 		return err
 	}

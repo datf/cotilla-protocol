@@ -35,12 +35,13 @@ type CallMediaTransport struct {
 	self   string
 	config webrtc.Configuration
 
-	mu            sync.Mutex
-	signalSender  func(scopeID, target, kind, payload string) error
-	onMediaFrame  func(scopeID, fromPeer, mediaKind string, kid uint64, plaintext []byte)
-	onPeerState   func(scopeID, peerAddr string, state webrtc.PeerConnectionState)
-	onError       func(scopeID, peerAddr, op string, err error)
-	pendingOffers map[callPeerKey]bool
+	mu                sync.Mutex
+	signalSender      func(scopeID, target, kind, payload string) error
+	onMediaFrame      func(scopeID, fromPeer, mediaKind string, kid uint64, plaintext []byte)
+	onPeerState       func(scopeID, peerAddr string, state webrtc.PeerConnectionState)
+	onError           func(scopeID, peerAddr, op string, err error)
+	onKeyFrameRequest func(scopeID string)
+	pendingOffers     map[callPeerKey]bool
 
 	encAudio atomic.Uint64
 	encVideo atomic.Uint64
@@ -95,6 +96,23 @@ func (t *CallMediaTransport) OnError(cb func(scopeID, peerAddr, op string, err e
 	t.mu.Lock()
 	t.onError = cb
 	t.mu.Unlock()
+}
+
+// OnKeyFrameRequest registers a callback invoked when a remote peer sends RTCP PLI/FIR
+// or when a secondary call PeerConnection reaches Connected state.
+func (t *CallMediaTransport) OnKeyFrameRequest(cb func(scopeID string)) {
+	t.mu.Lock()
+	t.onKeyFrameRequest = cb
+	t.mu.Unlock()
+}
+
+func (t *CallMediaTransport) requestKeyFrame(scopeID string) {
+	t.mu.Lock()
+	cb := t.onKeyFrameRequest
+	t.mu.Unlock()
+	if cb != nil {
+		cb(scopeID)
+	}
 }
 
 func (t *CallMediaTransport) reportError(scopeID, peerAddr, op string, err error) {

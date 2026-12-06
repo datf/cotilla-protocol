@@ -1,0 +1,9 @@
+.git
+dist
+node_modules
+svelte/node_modules
+cotilla-bootstrap/node_modules
+testbench/bin
+testbench/dist
+testbench/web
+testbench/browser/node_modules
