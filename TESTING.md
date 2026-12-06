@@ -7,11 +7,11 @@ Cotilla uses a multi-layered testing strategy combining Go unit/protocol tests, 
 ## 1. Quick Start Commands
 
 ```bash
-# 1. Fast Go unit & protocol tests (build dist/bootstrap/ first so cmd/server bootstrap tests pass)
-make bootstrap && go test -short -count=1 ./...
+# 1. Fast Go unit & protocol tests (build dist/bootstrap/ and fresh svelte bundle manifest first)
+make bootstrap svelte-bundle && go test -short -count=1 ./...
 
 # 2. Race detector across protocol, signaling server, seeder, and node daemon
-go test -race -short -count=1 ./internal/perfcheck ./pkg/cotilla ./cmd/server ./cmd/seeder ./cmd/node
+go test -race -short -count=1 ./internal/perfcheck ./internal/signaling ./pkg/cotilla ./pkg/cotillartc ./cmd/server ./cmd/seeder ./cmd/node
 
 # 3. Full performance, capacity, hop-limit, HyParView island-prevention & Go 1.27 goroutineleak suite
 make perf
@@ -22,8 +22,11 @@ make wasm && (GOOS=js GOARCH=wasm go list -deps ./wasm | grep -E "pion|websocket
 # 5. Svelte 5 typecheck, store/platform unit tests, and live signaling server test
 make server svelte-build && pnpm --prefix svelte check && pnpm --prefix svelte test
 
-# 6. Full containerized Podman E2E test bench (native + Svelte bootstrap/seeder + browser interop)
-make testbench
+# 6. Native Fyne client tests (against local protocol tree & standalone against pinned go.mod)
+make fyne-test && GOPROXY=off go -C ../p2p-chat-native-client test -short -count=1 ./...
+
+# 7. Full containerized Podman E2E test bench (2-core CI parity with GOMAXPROCS=2)
+GOMAXPROCS=2 make testbench
 ```
 
 ---
@@ -73,8 +76,8 @@ Run with `go test -short -count=1 ./...` or with `-race`:
 - **Core Protocol & Routing (`pkg/cotilla/cotilla_test.go`, `packet_test.go`, `hyparview_test.go`):** Single-node isolation, 3–5 peer messaging, routed `Packet` signing/encryption, `ExpandingBroadcaster`, HyParView active/passive view management, NAT relaying, on-demand chunked transfers, sliding-window flow control (`chunkPipelineWindow = 16`), and multi-peer swarm seeding.
 - **Cryptographic Hardening (`pkg/cotilla/crypto_hardening_test.go`, `invite_test.go`):** Signed `PeerInfo`, context-bound AEAD AAD, constant-time chunk verification, Noise_IK forward-secret 1:1 DMs (`cotilla-invite-v2`), 5-minute `ReplayWindow`, and length-prefixed `EncodeCanonical`.
 - **MLS TreeKEM & Scaling (`pkg/cotilla/treekem_test.go`, `scaling_test.go`):** LBBT structure, Merkle `TreeHash`, Ed25519 KeyPackages, single-shot HPKE roundtrips, PFS/PCS strict epoch isolation, 20+ peer scaling, expanding-ring sync ($1 \to 2 \to 4 \to 8$), 15-minute `MessageTTL` catch-up, signed `ChannelInvite` lineage, and eviction lockout.
-- **Secondary WebRTC SFrame Calls (`pkg/cotilla/calls_test.go`, `pkg/cotilla/sframe_test.go`, `pkg/cotillartc/call_media_test.go`):** RFC 9605 SFrame `AES_128_GCM_SHA256_128` keying via `MLS-Exporter`, multi-peer call isolation vs. 1:1 DMs, eviction revocation, and native Pion loopback media tests.
-- **Signaling, Bootstrap & Seeder (`cmd/server/*_test.go`, `cmd/seeder/*_test.go`, `cmd/node/*_test.go`):** Strict 1:1 `/ws` handshake, anchor pool retention/promotion, strictly 2-file `dist/bootstrap/` verification, HTTP gzip `/cotilla.wasm`, and end-to-end app bundle seeding.
+- **Secondary WebRTC SFrame Calls (`pkg/cotilla/calls_test.go`, `pkg/cotilla/sframe_test.go`, `pkg/cotillartc/call_media_test.go`):** RFC 9605 SFrame `AES_128_GCM_SHA256_128` keying via `MLS-Exporter`, 3-peer VP8 codec-aware prefix preservation & AAD verification across `ctr = 0..300` (`TestSFrameVP8CodecAwarePrefixAndCounterBoundary`), multi-peer call isolation vs. 1:1 DMs, eviction revocation, and native Pion loopback media tests.
+- **Signaling, Bootstrap & Seeder (`cmd/server/*_test.go`, `cmd/seeder/*_test.go`, `cmd/node/*_test.go`):** Strict 1:1 `/ws` handshake, anchor pool retention/promotion, strictly 2-file `dist/bootstrap/` verification, HTTP gzip `/cotilla.wasm`, Go ↔ WebCrypto JS `sframe-worker.js` wire compatibility for both audio and VP8 video (`TestWebSFrameWorker_RFC9605_WireCompatibilityAndReplay`), and end-to-end app bundle seeding.
 
 ---
 
@@ -116,10 +119,10 @@ make testbench-down               # Stop containers and remove network
 1. **Native Go Runner (`testbench/runner`, 8 scenarios):** 3-peer direct mesh formation, E2EE chat, on-demand 150 KB chunked transfer, transient disconnect + ring-buffer catch-up, peer-assisted NAT relay, 1:1 DM Noise_IK invite & formation, DM vs. group chat + SFrame secondary A/V isolation, and relayed DM chat.
 2. **Bootstrap → Seeder → Svelte E2E (`testbench/browser/test_svelte.js`, 5 scenarios):**
    - 3-peer single-file bootstrap → P2P seeder download → Svelte launch & `#room`/`#key` hash preservation (0 extra HTTP requests, 0 JS/WASM errors).
-   - 3-peer Svelte chat, on-demand attachment transfer, 1:1 DM isolation, MLS key rotation & eviction lockout.
+   - 3-peer Svelte chat (including `Shift+Enter` multi-line composer & `whitespace-pre-wrap` rendering), on-demand attachment transfer, 1:1 DM isolation, MLS key rotation & eviction lockout.
    - 3-peer Svelte SFrame Audio + Video call (0 `pipeErrors`, 0 rejected frames).
    - 6-client mixed mesh (3 Svelte Chromium + 3 Native Go containers) bidirectional chat & SFrame A/V call.
    - Insecure non-localhost HTTP origin (`isSecureContext === false`): clean bootstrap, 3-peer text chat, and graceful HTTPS/localhost error toasts for call/mic actions.
 3. **Classic Browser & Interop E2E (`testbench/browser/test.js`, 19 scenarios):** Covers burner room creation, mic/VAD, link joining, direct DataChannels, E2EE chat, voice/video streaming, 100 MB large file streaming, 4-client swarm seeding, 6-client mixed mesh (3 web + 3 native), channel invite lineage, spectator lockout, eviction & rogue partition rejection, and multi-room anchor churn survival.
-4. **Native Fyne Client Runner (`testbench/runner-fyne`, 10 scenarios):** Controls 4 containerized pure-Go headless Fyne clients (`cotilla-fyne-alice`..`cotilla-fyne-dave`) running the real `ui.AppShell` + `store.AppState` + `session.Manager`, verifying MLS room creation/invite joining, E2EE chat, on-demand 150 KB attachment + swarm failover, transient disconnect/reconnect catch-up, NAT relaying, Noise_IK 1:1 DM formation & isolation, secondary WebRTC + SFrame A/V DM/group calls, relayed DM chat, key rotation, spectator lockout, and eviction lockout (with DM survival and UI state assertions).
-5. **Svelte/Web + Fyne Mixed-Mesh E2E (`testbench/browser/test_fyne.js`, 5 scenarios):** Verifies 6-client mixed meshes (3 Seeded Svelte Chromium + 3 Fyne Native, and 3 Classic Web Chromium + 3 Fyne Native): bidirectional chat, unique-seed cross-client on-demand attachments & swarm failover, bidirectional Svelte ↔ Fyne 1:1 DM isolation, 6-client SFrame Opus+VP8 A/V calls, cross-client MLS rotation/delegation/spectator lockout/eviction & rogue immunity, and disconnect/refresh resilience.
+4. **Native Fyne Client Runner (`testbench/runner-fyne`, 10 scenarios):** Controls 4 containerized headless Fyne clients (`cotilla-fyne-alice`..`cotilla-fyne-dave`, built via multi-stage Alpine 3.24 `CGO_ENABLED=1` with `CGO_CFLAGS_ALLOW="-fno-strict-overflow"`, linking real `libvpx`, `opus`, and `pipewire-libs`, and running with `REAL_CODECS=1`) executing the real `ui.AppShell` + `store.AppState` + `session.Manager`, verifying MLS room creation/invite joining, E2EE chat, on-demand 150 KB attachment + swarm failover, transient disconnect/reconnect catch-up, NAT relaying, Noise_IK 1:1 DM formation & isolation, secondary WebRTC + SFrame A/V DM/group calls, relayed DM chat, key rotation, spectator lockout, and eviction lockout (with DM survival and UI state assertions).
+5. **Svelte/Web + Fyne Mixed-Mesh E2E (`testbench/browser/test_fyne.js`, 5 scenarios):** Verifies 6-client mixed meshes (3 Seeded Svelte Chromium + 3 Fyne Native, and 3 Classic Web Chromium + 3 Fyne Native): bidirectional chat, unique-seed cross-client on-demand attachments & swarm failover, bidirectional Svelte ↔ Fyne 1:1 DM isolation, 6-client SFrame Opus+VP8 A/V calls (including real `libvpx` VP8 Native→Chrome decode past SFrame `ctr >= 256` with `framesDecoded > 0`, `<video>.videoWidth > 0`, `readyState >= 2`, camera-off frame cleanup via `GET /call/participants`, and multi-room `room_peers` isolation excluding `Fyne-Dave` in Room B), cross-client MLS rotation/delegation/spectator lockout/eviction & rogue immunity, and disconnect/refresh resilience.

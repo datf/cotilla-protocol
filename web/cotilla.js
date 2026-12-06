@@ -1112,7 +1112,7 @@
       return res;
     }
 
-    async setLocalMediaTracks({ audioTrack, videoTrack, videoKind } = {}) {
+    async setLocalMediaTracks({ audioTrack, videoTrack, videoKind, videoParams } = {}) {
       if (audioTrack !== undefined) {
         this._localAudioTrack = audioTrack || null;
       }
@@ -1120,8 +1120,22 @@
         this._localVideoTrack = videoTrack || null;
         this._localVideoKind = videoKind || null;
       }
+      if (videoParams !== undefined) {
+        this._localVideoParams = videoParams || null;
+      }
       for (const scopeID of this.activeCalls.keys()) {
         await this._syncLocalTracksForScope(scopeID);
+      }
+    }
+
+    async updateVideoSenderParameters(videoParams) {
+      this._localVideoParams = videoParams || null;
+      for (const entry of this.callPCs.values()) {
+        if (entry.closed || !entry.videoSender) continue;
+        const track = entry.videoSender.track || this._localVideoTrack;
+        if (track) {
+          await this._applyVideoSenderParameters(entry.videoSender, track, this._localVideoParams);
+        }
       }
     }
 
@@ -1140,7 +1154,12 @@
           } catch {}
         }
         if (entry.videoSender && typeof entry.videoSender.replaceTrack === "function") {
-          try { await entry.videoSender.replaceTrack(wantVideo); } catch {}
+          try {
+            await entry.videoSender.replaceTrack(wantVideo);
+            if (wantVideo && this._localVideoParams) {
+              await this._applyVideoSenderParameters(entry.videoSender, wantVideo, this._localVideoParams);
+            }
+          } catch {}
         }
       }
     }
@@ -1226,6 +1245,38 @@
         if (params && Array.isArray(params.encodings) && params.encodings.length > 0) {
           if (params.encodings[0].maxBitrate === 64000) return;
           params.encodings[0].maxBitrate = 64000;
+          await sender.setParameters(params);
+        }
+      } catch {}
+    }
+
+    async _applyVideoSenderParameters(sender, track, videoParams) {
+      if (!sender || typeof sender.getParameters !== "function" || typeof sender.setParameters !== "function") return;
+      if (!track || !videoParams) return;
+      try {
+        const params = sender.getParameters();
+        if (!params || !Array.isArray(params.encodings) || params.encodings.length === 0) return;
+        const enc = params.encodings[0];
+        let changed = false;
+
+        if (videoParams.maxFramerate && enc.maxFramerate !== videoParams.maxFramerate) {
+          enc.maxFramerate = videoParams.maxFramerate;
+          changed = true;
+        }
+
+        let targetScale = 1.0;
+        if (videoParams.maxWidth && videoParams.maxHeight && typeof track.getSettings === "function") {
+          const settings = track.getSettings();
+          if (settings && settings.width > 0 && settings.height > 0) {
+            targetScale = Math.max(1.0, settings.width / videoParams.maxWidth, settings.height / videoParams.maxHeight);
+          }
+        }
+        if (Math.abs((enc.scaleResolutionDownBy || 1.0) - targetScale) > 0.01) {
+          enc.scaleResolutionDownBy = targetScale;
+          changed = true;
+        }
+
+        if (changed) {
           await sender.setParameters(params);
         }
       } catch {}
@@ -1335,6 +1386,9 @@
         this._attachSFrameTransform(entry, videoTr.sender, "encrypt", "video");
         this._attachSFrameTransform(entry, videoTr.receiver, "decrypt", "video");
         this._applyCodecPreferences(pc);
+        if (sendVideo && this._localVideoParams) {
+          void this._applyVideoSenderParameters(entry.videoSender, sendVideo, this._localVideoParams);
+        }
       }
 
       return entry;
@@ -1365,7 +1419,11 @@
           this._attachSFrameTransform(entry, tr.sender, "encrypt", "video");
           this._attachSFrameTransform(entry, tr.receiver, "decrypt", "video");
           if (tr.sender && typeof tr.sender.replaceTrack === "function") {
-            tr.sender.replaceTrack(sendVideo).catch(() => {});
+            tr.sender.replaceTrack(sendVideo).then(() => {
+              if (sendVideo && this._localVideoParams) {
+                return this._applyVideoSenderParameters(tr.sender, sendVideo, this._localVideoParams);
+              }
+            }).catch(() => {});
           }
         }
       }
@@ -1480,6 +1538,9 @@
         if (entry.closed) return;
         await entry.pc.setLocalDescription(answer);
         await this._applyAudioSenderParameters(entry.audioSender);
+        if (entry.videoSender && (entry.videoSender.track || this._localVideoTrack) && this._localVideoParams) {
+          await this._applyVideoSenderParameters(entry.videoSender, entry.videoSender.track || this._localVideoTrack, this._localVideoParams);
+        }
         const sdpStr = entry.pc.localDescription ? entry.pc.localDescription.sdp : answer.sdp;
         const wasm = this._wasm();
         if (wasm.sendCallSignal) {
@@ -1494,6 +1555,9 @@
       if (sig.kind === "answer") {
         await entry.pc.setRemoteDescription({ type: "answer", sdp: sig.payload });
         await this._applyAudioSenderParameters(entry.audioSender);
+        if (entry.videoSender && (entry.videoSender.track || this._localVideoTrack) && this._localVideoParams) {
+          await this._applyVideoSenderParameters(entry.videoSender, entry.videoSender.track || this._localVideoTrack, this._localVideoParams);
+        }
         await this._flushPendingCandidates(entry);
       } else if (sig.kind === "candidate") {
         let cand;
