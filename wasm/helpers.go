@@ -22,6 +22,8 @@ var (
 	iceConfig   = rtc.STUNURLsToICEServers(rtc.DefaultSTUNURLs)
 
 	jsOnMessage            js.Value
+	jsOnMessageEdit        js.Value
+	jsOnMessageDelete      js.Value
 	jsOnAttachmentOffer    js.Value
 	jsOnAttachmentProgress js.Value
 	jsOnAttachment         js.Value
@@ -36,6 +38,8 @@ var (
 	jsOnPeerFailed         js.Value
 	jsOnOpen               js.Value
 	jsOnDMMessage          js.Value
+	jsOnDMMessageEdit      js.Value
+	jsOnDMMessageDelete    js.Value
 	jsOnMemberEvicted      js.Value
 	jsOnEpochCommit        js.Value
 	jsOnAnchorIntro        js.Value
@@ -264,30 +268,27 @@ func ensureTransport(stunURLs []string) {
 	})
 }
 
-func handleDMRelayPayload(payload []byte) {
-	var env cot.Envelope
-	if err := json.Unmarshal(payload, &env); err != nil || env.RoomID == "" {
+func handleDMRelayPayload(from string, payload []byte) {
+	if node == nil {
 		return
 	}
-	dmMu.RLock()
-	key, ok := dmSessions[env.RoomID]
-	dmMu.RUnlock()
-	if !ok {
+	env, chat, ok := node.ProcessDMEnvelope(from, payload)
+	if !ok || env == nil {
 		return
 	}
-	if err := env.Verify(env.RoomID, 5*time.Minute); err != nil {
-		return
-	}
-	plaintext, err := env.Decrypt(key)
-	if err != nil {
-		return
-	}
-	var chat cot.ChatPayload
-	if err := json.Unmarshal(plaintext, &chat); err != nil {
-		return
-	}
-	if jsOnDMMessage.Type() == js.TypeFunction {
-		jsOnDMMessage.Invoke(env.AuthorPubKey, env.RoomID, chat.Text)
+	switch chat.Type {
+	case "", cot.ChatTypeMessage:
+		if jsOnDMMessage.Type() == js.TypeFunction {
+			jsOnDMMessage.Invoke(env.AuthorPubKey, env.RoomID, chat.Text, env.ID(), float64(env.Timestamp))
+		}
+	case cot.ChatTypeEdit:
+		if jsOnDMMessageEdit.Type() == js.TypeFunction {
+			jsOnDMMessageEdit.Invoke(env.AuthorPubKey, env.RoomID, chat.TargetMsgID, chat.Text, float64(env.Timestamp))
+		}
+	case cot.ChatTypeDelete:
+		if jsOnDMMessageDelete.Type() == js.TypeFunction {
+			jsOnDMMessageDelete.Invoke(env.AuthorPubKey, env.RoomID, chat.TargetMsgID, float64(env.Timestamp))
+		}
 	}
 }
 
@@ -297,6 +298,18 @@ func buildNodeHooks() cot.Hooks {
 			if jsOnMessage.Type() == js.TypeFunction {
 				envJSON, _ := json.Marshal(env)
 				jsOnMessage.Invoke(string(envJSON), string(plaintext))
+			}
+		},
+		OnMessageEdit: func(env *cot.Envelope, targetMsgID, newText string) {
+			if jsOnMessageEdit.Type() == js.TypeFunction {
+				envJSON, _ := json.Marshal(env)
+				jsOnMessageEdit.Invoke(string(envJSON), targetMsgID, newText)
+			}
+		},
+		OnMessageDelete: func(env *cot.Envelope, targetMsgID string) {
+			if jsOnMessageDelete.Type() == js.TypeFunction {
+				envJSON, _ := json.Marshal(env)
+				jsOnMessageDelete.Invoke(string(envJSON), targetMsgID)
 			}
 		},
 		OnAttachmentOffer: func(meta *cot.AttachmentMeta) {
@@ -419,7 +432,7 @@ func buildNodeHooks() cot.Hooks {
 		},
 		OnRelayPayload: func(from, relayType string, payload []byte) {
 			if relayType == "dm" {
-				handleDMRelayPayload(payload)
+				handleDMRelayPayload(from, payload)
 			}
 		},
 	}

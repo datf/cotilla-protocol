@@ -28,6 +28,8 @@ type WebRTCTransport interface {
 // Hooks defines event callbacks for incoming room, overlay, call, and app distribution activities.
 type Hooks struct {
 	OnMessage            func(env *Envelope, plaintext []byte)
+	OnMessageEdit        func(env *Envelope, targetMsgID, newText string)
+	OnMessageDelete      func(env *Envelope, targetMsgID string)
 	OnAttachmentOffer    func(meta *AttachmentMeta)
 	OnAttachment         func(meta *AttachmentMeta, data []byte)
 	OnAttachmentProgress func(fileID string, receivedChunks, totalChunks int)
@@ -52,10 +54,11 @@ type Hooks struct {
 	Log                  func(msg string)
 }
 
-// ChatPayload is the plaintext content of an encrypted chat message envelope.
+// ChatPayload is the plaintext content of an encrypted chat message or mutation envelope.
 type ChatPayload struct {
-	Type string `json:"type"` // "chat"
-	Text string `json:"text"`
+	Type        string `json:"type"`                    // "chat" | "edit" | "delete"
+	Text        string `json:"text,omitempty"`          // body for "chat" or replacement text for "edit"
+	TargetMsgID string `json:"target_msg_id,omitempty"` // original Envelope.ID() for "edit" or "delete"
 }
 
 const (
@@ -488,6 +491,7 @@ func (n *Node) SendChannelMessage(channelID, text string) (*Envelope, error) {
 
 	n.mu.Lock()
 	if cur := n.channelLocked(roomID); cur != nil {
+		cur.ledger.recordOriginal(env)
 		cur.RingBuffer.Push(env)
 		recordSeenEnvelopeLocked(cur, env.ID())
 	}
@@ -519,17 +523,15 @@ func (n *Node) processEnvelope(env *Envelope, maxSkew time.Duration, isCatchUp b
 	if err := env.Verify(ch.RoomID, maxSkew); err != nil {
 		return false
 	}
-	plain, ok := n.decryptAndStoreEnvelope(ch, env, isCatchUp)
+	events, ok := n.decryptAndStoreEnvelope(ch, env, isCatchUp)
 	if !ok {
 		return false
 	}
-	if n.Hooks.OnMessage != nil {
-		n.Hooks.OnMessage(env, plain)
-	}
+	n.dispatchChatEvents(events)
 	return true
 }
 
-func (n *Node) decryptAndStoreEnvelope(ch *ChannelState, env *Envelope, isCatchUp bool) ([]byte, bool) {
+func (n *Node) decryptAndStoreEnvelope(ch *ChannelState, env *Envelope, isCatchUp bool) ([]appliedChatEvent, bool) {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 
@@ -556,9 +558,13 @@ func (n *Node) decryptAndStoreEnvelope(ch *ChannelState, env *Envelope, isCatchU
 			return nil, false
 		}
 	}
-	ch.RingBuffer.Push(env)
-	recordSeenEnvelopeLocked(ch, env.ID())
-	return plain, true
+	chat := parseChatPayload(plain)
+	events := ch.ledger.applyChatEnvelope(env, plain, chat)
+	if len(events) == 0 {
+		return nil, false
+	}
+	applyEventsToRingBufferLocked(ch, events)
+	return events, true
 }
 
 // Leave broadcasts a signed voluntary departure packet and stops background loops.

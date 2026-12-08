@@ -462,6 +462,7 @@
           const env = JSON.parse(envJSON);
           const data = JSON.parse(plaintext);
           this._emit("message", {
+            msgID: env.msg_id || "",
             author: env.author_pub_key,
             text: data.text || plaintext,
             ts: env.timestamp || Date.now(),
@@ -469,6 +470,7 @@
           });
         } catch {
           this._emit("message", {
+            msgID: "",
             author: "peer",
             text: plaintext,
             ts: Date.now(),
@@ -476,6 +478,39 @@
           });
         }
       });
+
+      if (wasm.setOnMessageEdit) {
+        wasm.setOnMessageEdit((envJSON, targetMsgID, newText) => {
+          try {
+            const env = JSON.parse(envJSON);
+            this._emit("messageEdited", {
+              author: env.author_pub_key,
+              targetMsgID,
+              text: newText,
+              ts: env.timestamp || Date.now(),
+              envelope: env,
+            });
+          } catch (err) {
+            console.error("message edit callback error", err);
+          }
+        });
+      }
+
+      if (wasm.setOnMessageDelete) {
+        wasm.setOnMessageDelete((envJSON, targetMsgID) => {
+          try {
+            const env = JSON.parse(envJSON);
+            this._emit("messageDeleted", {
+              author: env.author_pub_key,
+              targetMsgID,
+              ts: env.timestamp || Date.now(),
+              envelope: env,
+            });
+          } catch (err) {
+            console.error("message delete callback error", err);
+          }
+        });
+      }
 
       if (wasm.setOnAttachmentOffer) {
         wasm.setOnAttachmentOffer((metaJSON) => {
@@ -573,8 +608,31 @@
       }
 
       if (wasm.setOnDMMessage) {
-        wasm.setOnDMMessage((author, roomID, text) => {
-          this._emit("dmMessage", { author, roomID, text, ts: Date.now() });
+        wasm.setOnDMMessage((author, roomID, text, msgID, ts) => {
+          this._emit("dmMessage", { author, roomID, text, msgID: msgID || "", ts: ts || Date.now() });
+        });
+      }
+
+      if (wasm.setOnDMMessageEdit) {
+        wasm.setOnDMMessageEdit((author, roomID, targetMsgID, newText, ts) => {
+          this._emit("dmMessageEdited", {
+            author,
+            roomID,
+            targetMsgID,
+            text: newText,
+            ts: ts || Date.now(),
+          });
+        });
+      }
+
+      if (wasm.setOnDMMessageDelete) {
+        wasm.setOnDMMessageDelete((author, roomID, targetMsgID, ts) => {
+          this._emit("dmMessageDeleted", {
+            author,
+            roomID,
+            targetMsgID,
+            ts: ts || Date.now(),
+          });
         });
       }
 
@@ -902,6 +960,22 @@
       return parseCotillaJSON(this._wasm().sendMessage(text));
     }
 
+    editMessage(targetMsgID, newText) {
+      const wasm = this._wasm();
+      if (!wasm.editMessage) {
+        throw new Error("editMessage unavailable in WASM runtime");
+      }
+      return parseCotillaJSON(wasm.editMessage(targetMsgID, newText));
+    }
+
+    deleteMessage(targetMsgID) {
+      const wasm = this._wasm();
+      if (!wasm.deleteMessage) {
+        throw new Error("deleteMessage unavailable in WASM runtime");
+      }
+      return parseCotillaJSON(wasm.deleteMessage(targetMsgID));
+    }
+
     sendDirectInvite(peer, kind = "dm", title = "Private Chat") {
       return parseCotillaJSON(this._wasm().sendDirectInvite(peer, kind, title));
     }
@@ -924,6 +998,22 @@
         throw new Error("sendDMMessage unavailable in WASM runtime");
       }
       return parseCotillaJSON(wasm.sendDMMessage(peer, roomID, roomKey, text));
+    }
+
+    editDMMessage(peer, roomID, targetMsgID, newText) {
+      const wasm = this._wasm();
+      if (!wasm.editDMMessage) {
+        throw new Error("editDMMessage unavailable in WASM runtime");
+      }
+      return parseCotillaJSON(wasm.editDMMessage(peer, roomID, targetMsgID, newText));
+    }
+
+    deleteDMMessage(peer, roomID, targetMsgID) {
+      const wasm = this._wasm();
+      if (!wasm.deleteDMMessage) {
+        throw new Error("deleteDMMessage unavailable in WASM runtime");
+      }
+      return parseCotillaJSON(wasm.deleteDMMessage(peer, roomID, targetMsgID));
     }
 
     shareAttachment(name, mimeType, bytesUint8) {

@@ -34,6 +34,7 @@ type dmScope struct {
 	RoomID   string
 	PeerAddr string
 	RoomKey  RoomKey
+	ledger   *messageLedger
 }
 
 type callSession struct {
@@ -56,7 +57,18 @@ func (n *Node) RegisterDMScope(roomID, peerAddr string, key RoomKey) error {
 	if n.dmScopes == nil {
 		n.dmScopes = make(map[string]*dmScope)
 	}
-	n.dmScopes[roomID] = &dmScope{RoomID: roomID, PeerAddr: peerAddr, RoomKey: key}
+	if existing, ok := n.dmScopes[roomID]; ok && existing.PeerAddr == peerAddr && existing.RoomKey == key {
+		if existing.ledger == nil {
+			existing.ledger = newMessageLedger()
+		}
+	} else {
+		n.dmScopes[roomID] = &dmScope{
+			RoomID:   roomID,
+			PeerAddr: peerAddr,
+			RoomKey:  key,
+			ledger:   newMessageLedger(),
+		}
+	}
 	n.mu.Unlock()
 	return nil
 }

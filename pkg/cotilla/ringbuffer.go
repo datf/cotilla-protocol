@@ -135,6 +135,25 @@ func (rb *RingBuffer) All() []*Envelope {
 	return out
 }
 
+// Remove deletes the envelope matching msgID from the ring buffer, returning true if found.
+func (rb *RingBuffer) Remove(msgID string) bool {
+	if msgID == "" {
+		return false
+	}
+	rb.mu.Lock()
+	defer rb.mu.Unlock()
+
+	for i, item := range rb.items {
+		if item.ID() == msgID {
+			copy(rb.items[i:], rb.items[i+1:])
+			rb.items[len(rb.items)-1] = nil
+			rb.items = rb.items[:len(rb.items)-1]
+			return true
+		}
+	}
+	return false
+}
+
 // Len returns the number of active items in the ring buffer.
 func (rb *RingBuffer) Len() int {
 	rb.mu.RLock()

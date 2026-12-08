@@ -122,6 +122,34 @@ func jsSendChannelMessage(this js.Value, args []js.Value) any {
 	return result(env)
 }
 
+func jsEditMessage(this js.Value, args []js.Value) any {
+	if node == nil {
+		return errResult(fmt.Errorf("room not joined"))
+	}
+	if len(args) < 2 {
+		return errResult(fmt.Errorf("editMessage requires targetMsgID and newText"))
+	}
+	env, err := node.EditMessage(args[0].String(), args[1].String())
+	if err != nil {
+		return errResult(err)
+	}
+	return result(env)
+}
+
+func jsDeleteMessage(this js.Value, args []js.Value) any {
+	if node == nil {
+		return errResult(fmt.Errorf("room not joined"))
+	}
+	if len(args) < 1 {
+		return errResult(fmt.Errorf("deleteMessage requires targetMsgID"))
+	}
+	env, err := node.DeleteMessage(args[0].String())
+	if err != nil {
+		return errResult(err)
+	}
+	return result(env)
+}
+
 func jsShareAttachment(this js.Value, args []js.Value) any {
 	if node == nil {
 		return errResult(fmt.Errorf("room not joined"))
@@ -306,18 +334,39 @@ func jsSendDMMessage(this js.Value, args []js.Value) any {
 	dmSessions[roomID] = key
 	dmInvitePeers[roomID] = targetPeer
 	dmMu.Unlock()
-	_ = node.RegisterDMScope(roomID, targetPeer, key)
+	if err := node.RegisterDMScope(roomID, targetPeer, key); err != nil {
+		return errResult(err)
+	}
+	env, err := node.SendDMMessage(targetPeer, roomID, text)
+	if err != nil {
+		return errResult(err)
+	}
+	return result(env)
+}
 
-	chatPayload, _ := json.Marshal(cot.ChatPayload{Type: "chat", Text: text})
-	env, err := cot.NewEnvelope(self, roomID, key, chatPayload)
+func jsEditDMMessage(this js.Value, args []js.Value) any {
+	if node == nil {
+		return errResult(fmt.Errorf("room not joined"))
+	}
+	if len(args) < 4 {
+		return errResult(fmt.Errorf("editDMMessage requires targetPeer, roomID, targetMsgID, newText"))
+	}
+	env, err := node.EditDMMessage(args[0].String(), args[1].String(), args[2].String(), args[3].String())
 	if err != nil {
 		return errResult(err)
 	}
-	envBytes, err := json.Marshal(env)
-	if err != nil {
-		return errResult(err)
+	return result(env)
+}
+
+func jsDeleteDMMessage(this js.Value, args []js.Value) any {
+	if node == nil {
+		return errResult(fmt.Errorf("room not joined"))
 	}
-	if err := node.SendViaRelay(targetPeer, "dm", envBytes); err != nil {
+	if len(args) < 3 {
+		return errResult(fmt.Errorf("deleteDMMessage requires targetPeer, roomID, targetMsgID"))
+	}
+	env, err := node.DeleteDMMessage(args[0].String(), args[1].String(), args[2].String())
+	if err != nil {
 		return errResult(err)
 	}
 	return result(env)

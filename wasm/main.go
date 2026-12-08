@@ -56,7 +56,11 @@ func register() {
 		"joinChannel":                   js.FuncOf(jsJoinChannel),
 		"sendMessage":                   js.FuncOf(jsSendMessage),
 		"sendChannelMessage":            js.FuncOf(jsSendChannelMessage),
+		"editMessage":                   js.FuncOf(jsEditMessage),
+		"deleteMessage":                 js.FuncOf(jsDeleteMessage),
 		"sendDMMessage":                 js.FuncOf(jsSendDMMessage),
+		"editDMMessage":                 js.FuncOf(jsEditDMMessage),
+		"deleteDMMessage":               js.FuncOf(jsDeleteDMMessage),
 		"registerDMSession":             js.FuncOf(jsRegisterDMSession),
 		"sendDirectInvite":              js.FuncOf(jsSendDirectInvite),
 		"respondDirectInvite":           js.FuncOf(jsRespondDirectInvite),
@@ -102,7 +106,11 @@ func register() {
 
 		// Event Callbacks
 		"setOnMessage":            js.FuncOf(func(this js.Value, args []js.Value) any { jsOnMessage = args[0]; return nil }),
+		"setOnMessageEdit":        js.FuncOf(func(this js.Value, args []js.Value) any { jsOnMessageEdit = args[0]; return nil }),
+		"setOnMessageDelete":      js.FuncOf(func(this js.Value, args []js.Value) any { jsOnMessageDelete = args[0]; return nil }),
 		"setOnDMMessage":          js.FuncOf(func(this js.Value, args []js.Value) any { jsOnDMMessage = args[0]; return nil }),
+		"setOnDMMessageEdit":      js.FuncOf(func(this js.Value, args []js.Value) any { jsOnDMMessageEdit = args[0]; return nil }),
+		"setOnDMMessageDelete":    js.FuncOf(func(this js.Value, args []js.Value) any { jsOnDMMessageDelete = args[0]; return nil }),
 		"setOnAttachmentOffer":    js.FuncOf(func(this js.Value, args []js.Value) any { jsOnAttachmentOffer = args[0]; return nil }),
 		"setOnAttachmentProgress": js.FuncOf(func(this js.Value, args []js.Value) any { jsOnAttachmentProgress = args[0]; return nil }),
 		"setOnAttachment":         js.FuncOf(func(this js.Value, args []js.Value) any { jsOnAttachment = args[0]; return nil }),

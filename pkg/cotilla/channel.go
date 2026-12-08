@@ -20,17 +20,18 @@ type Envelope struct {
 	Timestamp    int64  `json:"timestamp"`
 	Signature    string `json:"signature"`
 	EpochID      int64  `json:"epoch_id,omitempty"`
-	MsgID        string `json:"-"`
+	MsgID        string `json:"msg_id,omitempty"`
 }
 
-// ID returns the unique message identifier (SHA-256 hash of signature and nonce).
-func (e *Envelope) ID() string {
-	if e.MsgID != "" {
-		return e.MsgID
-	}
+// computeID returns the deterministic canonical message identifier without mutating e.
+func (e *Envelope) computeID() string {
 	h := sha256.Sum256([]byte(e.Signature + ":" + e.Nonce))
-	e.MsgID = hex.EncodeToString(h[:16])
-	return e.MsgID
+	return hex.EncodeToString(h[:16])
+}
+
+// ID returns the unique canonical message identifier (SHA-256 hash of signature and nonce).
+func (e *Envelope) ID() string {
+	return e.computeID()
 }
 
 // NewEnvelope creates, encrypts, and signs a message envelope for roomID at epoch 0.
@@ -59,7 +60,7 @@ func NewEnvelopeWithEpoch(id *Identity, roomID string, roomKey RoomKey, epochID 
 		Signature:    hex.EncodeToString(id.Sign(canonical)),
 		EpochID:      epochID,
 	}
-	_ = env.ID()
+	env.MsgID = env.computeID()
 	return env, nil
 }
 
@@ -80,6 +81,11 @@ func (e *Envelope) Verify(expectedRoomID string, maxClockSkew time.Duration) err
 	canonical := CanonicalEnvelopePayload(e.RoomID, e.AuthorPubKey, e.Nonce, e.Ciphertext, e.EpochID, e.Timestamp)
 	if !Verify(e.AuthorPubKey, canonical, e.Signature) {
 		return errors.New("cotilla: invalid envelope signature")
+	}
+	// Always enforce canonical MsgID so a peer cannot spoof msg_id in JSON,
+	// without mutating already-canonical envelopes (keeping concurrent reads race-free).
+	if canonicalID := e.computeID(); e.MsgID != canonicalID {
+		e.MsgID = canonicalID
 	}
 	return nil
 }
@@ -107,6 +113,7 @@ type ChannelState struct {
 	BootstrapKey RoomKey // Initial PSK / K0 bootstrap key
 
 	RingBuffer *RingBuffer
+	ledger     *messageLedger
 
 	// Epoch Ratchet, Dynamic Membership & TreeKEM (RFC 9420)
 	currentEpoch     int64
@@ -165,6 +172,7 @@ func newChannelState(roomID string, roomKey RoomKey, kind ChannelKind, myKp *Key
 		RoomKey:              roomKey,
 		BootstrapKey:         roomKey,
 		RingBuffer:           NewRingBuffer(cfg.RingBufferCapacity, cfg.MessageTTL),
+		ledger:               newMessageLedger(),
 		memberJoinEpoch:      make(map[string]int64),
 		commitHistory:        make([]*EpochCommit, 0),
 		pendingCommits:       make(map[int64]*EpochCommit),
