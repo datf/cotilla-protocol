@@ -290,6 +290,39 @@ async function runBrowserE2E() {
     );
     logPass("Alice received and decrypted Bob's reply!");
 
+    // Web -> Web edit & delete verification
+    const msg1ID = await pageAlice.evaluate((txt) => {
+      const m = window.cotillaApp.getMessages("main").find((x) => x.text === txt);
+      return m ? m.id : "";
+    }, msg1);
+    const msg1Edited = `${msg1} [edited]`;
+    await pageAlice.evaluate((id, next) => window.cotillaApp.editMessage("main", id, next), msg1ID, msg1Edited);
+    await pageBob.waitForFunction(
+      (id, expected) => {
+        const li = document.querySelector(`#messages li[data-msg-id="${id}"]`);
+        return !!li && li.dataset.edited === "true" && (li.querySelector(".msg-body")?.textContent || "").includes(expected);
+      },
+      { timeout: 10000 },
+      msg1ID,
+      msg1Edited
+    );
+    logPass("Web -> Web edit verified on Bob!");
+
+    const msg2ID = await pageBob.evaluate((txt) => {
+      const m = window.cotillaApp.getMessages("main").find((x) => x.text === txt);
+      return m ? m.id : "";
+    }, msg2);
+    await pageBob.evaluate((id) => window.cotillaApp.deleteMessage("main", id), msg2ID);
+    await pageAlice.waitForFunction(
+      (id) => {
+        const li = document.querySelector(`#messages li[data-msg-id="${id}"]`);
+        return !!li && li.dataset.deleted === "true" && (li.querySelector(".msg-body")?.textContent || "") === "Message deleted";
+      },
+      { timeout: 10000 },
+      msg2ID
+    );
+    logPass("Web -> Web delete tombstone verified on Alice!");
+
     // Step 6: Verify SFrame-encrypted audio delivery over dedicated secondary WebRTC connection
     logStep("6/12", "Verifying live SFrame-encrypted microphone audio over secondary WebRTC connection...");
     const bobVoiceBtn = await pageBob.waitForSelector("#btn-voice", { visible: true });
@@ -480,7 +513,20 @@ async function runBrowserE2E() {
       { timeout: 10000 },
       postRefreshMsg
     );
-    logPass("Post-refresh message verified on Bob!");
+    // Verify refreshed Alice caught up edited msg1 and did NOT recover deleted msg2 plaintext
+    await pageAlice.waitForFunction(
+      (expected) => Array.from(document.querySelectorAll("#messages li .msg-body")).some((m) => m.textContent.includes(expected)),
+      { timeout: 10000 },
+      msg1Edited
+    );
+    const aliceLeakedDeleted = await pageAlice.evaluate(
+      (deletedTxt) => Array.from(document.querySelectorAll("#messages li .msg-body")).some((m) => m.textContent.includes(deletedTxt)),
+      msg2
+    );
+    if (aliceLeakedDeleted) {
+      logFail("Refreshed Alice unexpectedly recovered deleted msg2 plaintext from ring buffer!");
+    }
+    logPass("Post-refresh message, edited catch-up, and purged-delete privacy verified!");
 
     // Step 10: Browser 1:1 DM Invite, Modal Prompt, Session Tabs & Isolated Messaging
     logStep("10/12", "Testing Browser 1:1 DM invite, modal acceptance, and session isolation...");
@@ -537,7 +583,32 @@ async function runBrowserE2E() {
       { timeout: 10000 },
       browserDM
     );
-    logPass("Bob received and displayed private DM in the 1:1 session tab!");
+    // Web <-> Web 1:1 DM edit & delete
+    const dmMsgID = await pageAlice.evaluate((txt) => {
+      const m = window.cotillaApp.getMessages().find((x) => x.text === txt);
+      return m ? m.id : "";
+    }, browserDM);
+    const browserDMEdited = `${browserDM} [dm-edited]`;
+    await pageAlice.evaluate((id, next) => window.cotillaApp.editMessage("", id, next), dmMsgID, browserDMEdited);
+    await pageBob.waitForFunction(
+      (id, expected) => {
+        const li = document.querySelector(`#messages li[data-msg-id="${id}"]`);
+        return !!li && li.dataset.edited === "true" && (li.querySelector(".msg-body")?.textContent || "").includes(expected);
+      },
+      { timeout: 10000 },
+      dmMsgID,
+      browserDMEdited
+    );
+    await pageAlice.evaluate((id) => window.cotillaApp.deleteMessage("", id), dmMsgID);
+    await pageBob.waitForFunction(
+      (id) => {
+        const li = document.querySelector(`#messages li[data-msg-id="${id}"]`);
+        return !!li && li.dataset.deleted === "true" && (li.querySelector(".msg-body")?.textContent || "") === "Message deleted";
+      },
+      { timeout: 10000 },
+      dmMsgID
+    );
+    logPass("Bob received, edited, and deleted private DM in the 1:1 session tab!");
 
     // Switch both back to the main room tab to verify isolation
     await pageAlice.evaluate(() => document.querySelector("#tab-main")?.click());
@@ -1012,7 +1083,7 @@ async function runBrowserE2E() {
 
     // 1. Native Alice sends a message -> all 3 Web Clients receive it
     const nativeBroadcastMsg = "Broadcast from Native Alice to Mixed Mesh " + Date.now();
-    await postJSON(`${NATIVE_ALICE_URL}/send`, { text: nativeBroadcastMsg });
+    const nativeSendRes = await postJSON(`${NATIVE_ALICE_URL}/send`, { text: nativeBroadcastMsg });
 
     for (const [p, name] of [[pageWeb1, "Web-Client-1"], [pageWeb2, "Web-Client-2"], [pageWeb3, "Web-Client-3"]]) {
       await p.waitForFunction(
@@ -1025,6 +1096,99 @@ async function runBrowserE2E() {
       );
       logPass(`${name} received message from Native Alice.`);
     }
+
+    // Native edits -> Web checks; Native deletes -> Web checks
+    const nativeEdited = `${nativeBroadcastMsg} [native-edited]`;
+    await postJSON(`${NATIVE_ALICE_URL}/message/edit`, { msg_id: nativeSendRes.msg_id, text: nativeEdited });
+    for (const p of [pageWeb1, pageWeb2, pageWeb3]) {
+      await p.waitForFunction(
+        (id, expected) => {
+          const li = document.querySelector(`#messages li[data-msg-id="${id}"]`);
+          return !!li && li.dataset.edited === "true" && (li.querySelector(".msg-body")?.textContent || "").includes(expected);
+        },
+        { timeout: 10000 },
+        nativeSendRes.msg_id,
+        nativeEdited
+      );
+    }
+    const nativeDelRes = await postJSON(`${NATIVE_BOB_URL}/send`, { text: `Native-Bob-del-${Date.now()}` });
+    for (const p of [pageWeb1, pageWeb2, pageWeb3]) {
+      await p.waitForFunction((id) => !!document.querySelector(`#messages li[data-msg-id="${id}"]`), { timeout: 10000 }, nativeDelRes.msg_id);
+    }
+    await postJSON(`${NATIVE_BOB_URL}/message/delete`, { msg_id: nativeDelRes.msg_id });
+    for (const p of [pageWeb1, pageWeb2, pageWeb3]) {
+      await p.waitForFunction(
+        (id) => {
+          const li = document.querySelector(`#messages li[data-msg-id="${id}"]`);
+          return !!li && li.dataset.deleted === "true" && (li.querySelector(".msg-body")?.textContent || "") === "Message deleted";
+        },
+        { timeout: 10000 },
+        nativeDelRes.msg_id
+      );
+    }
+    logPass("Mixed-mesh Native -> Web edit & delete verified across all 3 Classic Web clients.");
+
+    // Web edits -> Web & Native check; Web deletes -> Web & Native check
+    const webMixEditOrig = `ClassicWeb1-mix-edit-${Date.now()}`;
+    await pageWeb1.type("#chat-input", webMixEditOrig);
+    await pageWeb1.click("#send-btn");
+    const webMixEditID = await pageWeb1.evaluate((t) => window.cotillaApp.getMessages("main").find((m) => m.text === t)?.id || "", webMixEditOrig);
+    for (const p of [pageWeb2, pageWeb3]) {
+      await p.waitForFunction((id) => !!document.querySelector(`#messages li[data-msg-id="${id}"]`), { timeout: 10000 }, webMixEditID);
+    }
+    const webMixEdited = `${webMixEditOrig} [web-edited]`;
+    await pageWeb1.evaluate((id, next) => window.cotillaApp.editMessage("main", id, next), webMixEditID, webMixEdited);
+    for (const p of [pageWeb2, pageWeb3]) {
+      await p.waitForFunction(
+        (id, expected) => {
+          const li = document.querySelector(`#messages li[data-msg-id="${id}"]`);
+          return !!li && li.dataset.edited === "true" && (li.querySelector(".msg-body")?.textContent || "").includes(expected);
+        },
+        { timeout: 10000 },
+        webMixEditID,
+        webMixEdited
+      );
+    }
+    let nativeBobSawWebEdit = false;
+    for (const deadline = Date.now() + 12000; Date.now() < deadline; ) {
+      const msgs = await fetchJSON(`${NATIVE_BOB_URL}/messages`);
+      if (Array.isArray(msgs) && msgs.some((m) => m.id === webMixEditID && m.edited && m.text === webMixEdited)) {
+        nativeBobSawWebEdit = true;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 250));
+    }
+    if (!nativeBobSawWebEdit) logFail("Native Bob did not observe Classic Web-1 message edit!");
+
+    const webMixDelOrig = `ClassicWeb1-mix-del-${Date.now()}`;
+    await pageWeb1.type("#chat-input", webMixDelOrig);
+    await pageWeb1.click("#send-btn");
+    const webMixDelID = await pageWeb1.evaluate((t) => window.cotillaApp.getMessages("main").find((m) => m.text === t)?.id || "", webMixDelOrig);
+    for (const p of [pageWeb2, pageWeb3]) {
+      await p.waitForFunction((id) => !!document.querySelector(`#messages li[data-msg-id="${id}"]`), { timeout: 10000 }, webMixDelID);
+    }
+    await pageWeb1.evaluate((id) => window.cotillaApp.deleteMessage("main", id), webMixDelID);
+    for (const p of [pageWeb2, pageWeb3]) {
+      await p.waitForFunction(
+        (id) => {
+          const li = document.querySelector(`#messages li[data-msg-id="${id}"]`);
+          return !!li && li.dataset.deleted === "true";
+        },
+        { timeout: 10000 },
+        webMixDelID
+      );
+    }
+    let nativeBobSawWebDel = false;
+    for (const deadline = Date.now() + 12000; Date.now() < deadline; ) {
+      const msgs = await fetchJSON(`${NATIVE_BOB_URL}/messages`);
+      if (Array.isArray(msgs) && msgs.some((m) => m.id === webMixDelID && m.deleted && m.text === "")) {
+        nativeBobSawWebDel = true;
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 250));
+    }
+    if (!nativeBobSawWebDel) logFail("Native Bob did not observe Classic Web-1 message delete!");
+    logPass("Mixed-mesh Classic Web -> Web & Native edit & delete verified.");
 
     // 2. Native Alice shares a file
     console.log("   Native Alice sharing native-share.bin (64KB)...");

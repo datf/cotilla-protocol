@@ -56,9 +56,17 @@ type CallStatsResponse struct {
 }
 
 type MessageResponse struct {
+	ID        string `json:"id"`
 	Author    string `json:"author"`
 	Text      string `json:"text"`
 	Timestamp int64  `json:"timestamp"`
+	Edited    bool   `json:"edited,omitempty"`
+	Deleted   bool   `json:"deleted,omitempty"`
+}
+
+type sendResponse struct {
+	Status string `json:"status"`
+	MsgID  string `json:"msg_id"`
 }
 
 type AttachmentResponse struct {
@@ -149,6 +157,46 @@ func checkMessageReceived(name, url, expectedText string) {
 	var st StatusResponse
 	_ = getJSON(url+"/status", &st)
 	fatal("container %s did not receive expected message: %s (status: peers=%d msgs=%d)", name, expectedText, len(st.Peers), st.MessagesCount)
+}
+
+func checkMessageEdited(name, url, msgID, expectedText string, isDM bool) {
+	endpoint := "/messages"
+	if isDM {
+		endpoint = "/dm/messages"
+	}
+	deadline := time.Now().Add(12 * time.Second)
+	for time.Now().Before(deadline) {
+		var msgs []MessageResponse
+		if err := getJSON(url+endpoint, &msgs); err == nil {
+			for _, m := range msgs {
+				if m.ID == msgID && m.Edited && !m.Deleted && m.Text == expectedText {
+					return
+				}
+			}
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	fatal("container %s did not observe edited message %s -> %q", name, msgID, expectedText)
+}
+
+func checkMessageDeleted(name, url, msgID string, isDM bool) {
+	endpoint := "/messages"
+	if isDM {
+		endpoint = "/dm/messages"
+	}
+	deadline := time.Now().Add(12 * time.Second)
+	for time.Now().Before(deadline) {
+		var msgs []MessageResponse
+		if err := getJSON(url+endpoint, &msgs); err == nil {
+			for _, m := range msgs {
+				if m.ID == msgID && m.Deleted && m.Text == "" {
+					return
+				}
+			}
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	fatal("container %s did not observe deleted tombstone for message %s", name, msgID)
 }
 
 func checkDMMessageReceived(name, url, expectedText string) {
@@ -330,10 +378,11 @@ func main() {
 	waitMesh("Charlie", charlieURL, 2)
 	fmt.Printf("   %s✓%s All 3 containers established direct WebRTC DataChannels with each other.\n", colorGreen, colorReset)
 
-	// Step 2: Full P2P Encrypted Messaging
-	fmt.Printf("\n%s[2/8] Testing full P2P encrypted chat broadcast & Ed25519 verification...%s\n", colorBold, colorReset)
+	// Step 2: Full P2P Encrypted Messaging + Live Edit & Delete
+	fmt.Printf("\n%s[2/8] Testing full P2P encrypted chat broadcast, edit, delete & Ed25519 verification...%s\n", colorBold, colorReset)
 	testMsg1 := fmt.Sprintf("E2E broadcast from Alice at %d", time.Now().UnixMilli())
-	if err := postJSON(aliceURL+"/send", map[string]string{"text": testMsg1}, nil); err != nil {
+	var sendRes1 sendResponse
+	if err := postJSON(aliceURL+"/send", map[string]string{"text": testMsg1}, &sendRes1); err != nil {
 		fatal("alice failed to send message: %v", err)
 	}
 
@@ -341,13 +390,28 @@ func main() {
 	checkMessageReceived("Charlie", charlieURL, testMsg1)
 	fmt.Printf("   %s✓%s Alice's encrypted message was verified and decrypted by Bob & Charlie.\n", colorGreen, colorReset)
 
+	// Alice edits testMsg1; Bob & Charlie must observe the edited text.
+	testMsg1Edited := testMsg1 + " [edited]"
+	if err := postJSON(aliceURL+"/message/edit", map[string]string{"msg_id": sendRes1.MsgID, "text": testMsg1Edited}, nil); err != nil {
+		fatal("alice failed to edit message: %v", err)
+	}
+	checkMessageEdited("Bob", bobURL, sendRes1.MsgID, testMsg1Edited, false)
+	checkMessageEdited("Charlie", charlieURL, sendRes1.MsgID, testMsg1Edited, false)
+	fmt.Printf("   %s✓%s Alice's signed edit propagated and verified on Bob & Charlie.\n", colorGreen, colorReset)
+
 	testMsg2 := fmt.Sprintf("E2E reply from Bob at %d", time.Now().UnixMilli())
-	if err := postJSON(bobURL+"/send", map[string]string{"text": testMsg2}, nil); err != nil {
+	var sendRes2 sendResponse
+	if err := postJSON(bobURL+"/send", map[string]string{"text": testMsg2}, &sendRes2); err != nil {
 		fatal("bob failed to send message: %v", err)
 	}
 	checkMessageReceived("Alice", aliceURL, testMsg2)
 	checkMessageReceived("Charlie", charlieURL, testMsg2)
-	fmt.Printf("   %s✓%s Bob's reply was verified and decrypted by Alice & Charlie.\n", colorGreen, colorReset)
+	if err := postJSON(bobURL+"/message/delete", map[string]string{"msg_id": sendRes2.MsgID}, nil); err != nil {
+		fatal("bob failed to delete message: %v", err)
+	}
+	checkMessageDeleted("Alice", aliceURL, sendRes2.MsgID, false)
+	checkMessageDeleted("Charlie", charlieURL, sendRes2.MsgID, false)
+	fmt.Printf("   %s✓%s Bob's reply & signed delete tombstone verified on Alice & Charlie.\n", colorGreen, colorReset)
 
 	// Step 3: Direct Chunked File Transfer & On-Demand Offer Protocol
 	fmt.Printf("\n%s[3/8] Testing on-demand chunked file attachment transfer (150 KB, SHA-256 validation)...%s\n", colorBold, colorReset)
@@ -429,32 +493,63 @@ func main() {
 	_ = postJSON(bobURL+"/set-auto-download", map[string]any{"auto_download": true}, nil)
 	fmt.Printf("   %s✓%s On-demand file transfer succeeded and SHA-256 checksum verified on Bob & Charlie.\n", colorGreen, colorReset)
 
-	// Step 4: Transient Network Drop & Ring Buffer Catch-Up
-	fmt.Printf("\n%s[4/8] Testing transient network blip & in-memory ring-buffer catch-up...%s\n", colorBold, colorReset)
+	// Step 4: Transient Network Drop & Ring Buffer Catch-Up (incl. Edit & Delete Tombstones)
+	fmt.Printf("\n%s[4/8] Testing transient network blip, ring-buffer catch-up & missed edit/delete tombstones...%s\n", colorBold, colorReset)
+	preDropMsg := fmt.Sprintf("Pre-drop message to delete (%d)", time.Now().UnixNano())
+	var preDropRes sendResponse
+	if err := postJSON(aliceURL+"/send", map[string]string{"text": preDropMsg}, &preDropRes); err != nil {
+		fatal("alice failed to send pre-drop message: %v", err)
+	}
+	checkMessageReceived("Bob", bobURL, preDropMsg)
+	checkMessageReceived("Charlie", charlieURL, preDropMsg)
+
 	fmt.Printf("   Simulating Charlie network drop (disconnecting signaling & WebRTC)...\n")
 	if err := postJSON(charlieURL+"/disconnect", nil, nil); err != nil {
 		fatal("failed to disconnect charlie: %v", err)
 	}
+	time.Sleep(250 * time.Millisecond)
 
-	// Alice sends 5 messages while Charlie is disconnected
-	fmt.Printf("   Alice is sending 5 messages while Charlie is offline...\n")
+	// While Charlie is offline: delete preDropMsg, send 5 messages, edit #2, delete #3.
+	if err := postJSON(aliceURL+"/message/delete", map[string]string{"msg_id": preDropRes.MsgID}, nil); err != nil {
+		fatal("alice failed to delete pre-drop message while charlie offline: %v", err)
+	}
+	checkMessageDeleted("Bob", bobURL, preDropRes.MsgID, false)
+
+	fmt.Printf("   Alice is sending 5 messages (editing #2, deleting #3) while Charlie is offline...\n")
 	offlineMsgs := make([]string, 5)
+	offlineIDs := make([]string, 5)
 	for i := 0; i < 5; i++ {
 		offlineMsgs[i] = fmt.Sprintf("Offline message #%d (%d)", i+1, time.Now().UnixNano())
-		_ = postJSON(aliceURL+"/send", map[string]string{"text": offlineMsgs[i]}, nil)
+		var res sendResponse
+		if err := postJSON(aliceURL+"/send", map[string]string{"text": offlineMsgs[i]}, &res); err != nil {
+			fatal("alice failed to send offline message %d: %v", i+1, err)
+		}
+		offlineIDs[i] = res.MsgID
 		time.Sleep(50 * time.Millisecond)
 	}
+	offlineEditedText := offlineMsgs[1] + " [edited-offline]"
+	if err := postJSON(aliceURL+"/message/edit", map[string]string{"msg_id": offlineIDs[1], "text": offlineEditedText}, nil); err != nil {
+		fatal("alice failed to edit offline message #2: %v", err)
+	}
+	if err := postJSON(aliceURL+"/message/delete", map[string]string{"msg_id": offlineIDs[2]}, nil); err != nil {
+		fatal("alice failed to delete offline message #3: %v", err)
+	}
+	checkMessageEdited("Bob", bobURL, offlineIDs[1], offlineEditedText, false)
+	checkMessageDeleted("Bob", bobURL, offlineIDs[2], false)
 
 	fmt.Printf("   Reconnecting Charlie & triggering catch-up from ring buffer...\n")
 	if err := postJSON(charlieURL+"/reconnect", nil, nil); err != nil {
 		fatal("failed to reconnect charlie: %v", err)
 	}
 
-	// Wait for Charlie to catch up
-	for _, m := range offlineMsgs {
-		checkMessageReceived("Charlie", charlieURL, m)
-	}
-	fmt.Printf("   %s✓%s Charlie successfully caught up on all 5 missed messages from ring buffer!\n", colorGreen, colorReset)
+	// Verify Charlie catches up on surviving messages, edited #2, tombstoned preDropMsg, and never sees deleted #3 plaintext.
+	checkMessageReceived("Charlie", charlieURL, offlineMsgs[0])
+	checkMessageEdited("Charlie", charlieURL, offlineIDs[1], offlineEditedText, false)
+	checkMessageReceived("Charlie", charlieURL, offlineMsgs[3])
+	checkMessageReceived("Charlie", charlieURL, offlineMsgs[4])
+	checkMessageDeleted("Charlie", charlieURL, preDropRes.MsgID, false)
+	assertNoMessageWithText("Charlie", charlieURL, offlineMsgs[2], false)
+	fmt.Printf("   %s✓%s Charlie caught up on missed messages, edited #2, tombstoned pre-drop msg, and never received purged #3!\n", colorGreen, colorReset)
 
 	// Step 5: Peer-Assisted NAT Relaying in Channel
 	fmt.Printf("\n%s[5/8] Testing peer-assisted NAT relaying (direct link blocked between Alice & Charlie)...%s\n", colorBold, colorReset)
@@ -544,14 +639,24 @@ func main() {
 	// Step 7: Cryptographic & Media Isolation (Messages & Audio)
 	fmt.Printf("\n%s[7/8] Testing channel & 1:1 DM cryptographic and media stream isolation...%s\n", colorBold, colorReset)
 
-	// Test 7A: DM chat isolation (Bob receives, Charlie receives NOTHING)
+	// Test 7A: DM chat isolation + DM edit & delete (Bob receives, Charlie receives NOTHING)
 	secretDMText := fmt.Sprintf("CONFIDENTIAL_DM_ALICE_TO_BOB_%d", time.Now().UnixMilli())
 	fmt.Printf("   Alice sends confidential DM message: '%s'...\n", secretDMText)
-	if err := postJSON(aliceURL+"/dm/send", map[string]string{"text": secretDMText}, nil); err != nil {
+	var dmRes sendResponse
+	if err := postJSON(aliceURL+"/dm/send", map[string]string{"text": secretDMText}, &dmRes); err != nil {
 		fatal("alice failed to send DM message: %v", err)
 	}
 	checkDMMessageReceived("Bob", bobURL, secretDMText)
-	fmt.Printf("   %s✓%s Bob received and decrypted the private DM message.\n", colorGreen, colorReset)
+	secretDMEdited := secretDMText + " [dm-edited]"
+	if err := postJSON(aliceURL+"/dm/edit", map[string]string{"msg_id": dmRes.MsgID, "text": secretDMEdited}, nil); err != nil {
+		fatal("alice failed to edit DM message: %v", err)
+	}
+	checkMessageEdited("Bob", bobURL, dmRes.MsgID, secretDMEdited, true)
+	if err := postJSON(aliceURL+"/dm/delete", map[string]string{"msg_id": dmRes.MsgID}, nil); err != nil {
+		fatal("alice failed to delete DM message: %v", err)
+	}
+	checkMessageDeleted("Bob", bobURL, dmRes.MsgID, true)
+	fmt.Printf("   %s✓%s Bob received, edited, and deleted private DM message.\n", colorGreen, colorReset)
 
 	// Verify Charlie did NOT receive the DM in either channel or DM
 	assertNoMessageWithText("Charlie", charlieURL, secretDMText, false)

@@ -75,6 +75,13 @@ type MessageItem struct {
 	Text      string `json:"text"`
 	Timestamp int64  `json:"timestamp"`
 	IsSelf    bool   `json:"is_self"`
+	Edited    bool   `json:"edited,omitempty"`
+	Deleted   bool   `json:"deleted,omitempty"`
+}
+
+type sendResp struct {
+	Status string `json:"status"`
+	MsgID  string `json:"msg_id"`
 }
 
 type AttachmentItem struct {
@@ -222,6 +229,66 @@ func waitMessage(p peerEndpoint, expected string) {
 		}
 		for _, m := range msgs {
 			if m.Text == expected {
+				return true
+			}
+		}
+		return false
+	})
+}
+
+func waitMessageEdited(p peerEndpoint, msgID, expected string) {
+	waitUntil(15*time.Second, fmt.Sprintf("%s observes edited group message %s -> %q", p.Name, msgID, expected), func() bool {
+		var msgs []MessageItem
+		if err := getJSON(p.URL+"/messages", &msgs); err != nil {
+			return false
+		}
+		for _, m := range msgs {
+			if m.ID == msgID && m.Edited && !m.Deleted && m.Text == expected {
+				return true
+			}
+		}
+		return false
+	})
+}
+
+func waitMessageDeleted(p peerEndpoint, msgID string) {
+	waitUntil(15*time.Second, fmt.Sprintf("%s observes deleted group message %s", p.Name, msgID), func() bool {
+		var msgs []MessageItem
+		if err := getJSON(p.URL+"/messages", &msgs); err != nil {
+			return false
+		}
+		for _, m := range msgs {
+			if m.ID == msgID && m.Deleted && m.Text == "" {
+				return true
+			}
+		}
+		return false
+	})
+}
+
+func waitDMMessageEdited(p peerEndpoint, peerAddr, msgID, expected string) {
+	waitUntil(15*time.Second, fmt.Sprintf("%s observes edited DM %s -> %q", p.Name, msgID, expected), func() bool {
+		var msgs []MessageItem
+		if err := getJSON(p.URL+"/dm/messages?peer="+peerAddr, &msgs); err != nil {
+			return false
+		}
+		for _, m := range msgs {
+			if m.ID == msgID && m.Edited && !m.Deleted && m.Text == expected {
+				return true
+			}
+		}
+		return false
+	})
+}
+
+func waitDMMessageDeleted(p peerEndpoint, peerAddr, msgID string) {
+	waitUntil(15*time.Second, fmt.Sprintf("%s observes deleted DM %s", p.Name, msgID), func() bool {
+		var msgs []MessageItem
+		if err := getJSON(p.URL+"/dm/messages?peer="+peerAddr, &msgs); err != nil {
+			return false
+		}
+		for _, m := range msgs {
+			if m.ID == msgID && m.Deleted && m.Text == "" {
 				return true
 			}
 		}

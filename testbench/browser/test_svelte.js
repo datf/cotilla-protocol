@@ -450,6 +450,56 @@ async function runSvelteE2E() {
     await sendSvelteChat(p2, msg2);
     await Promise.all([waitSvelteMessage(p1, msg2), waitSvelteMessage(p3, msg2)]);
 
+    // Web -> Web group edit & delete verification across 3 Svelte peers
+    const svelteMsg1ID = await p1.evaluate((t) => (window.cotillaApp.messages.get("main") || []).find((m) => m.text === t)?.id || "", msg1);
+    const msg1Edited = `${msg1} [edited]`;
+    await p1.evaluate((id, next) => window.cotillaApp.editMessage("main", id, next), svelteMsg1ID, msg1Edited);
+    await Promise.all([
+      p2.waitForFunction(
+        (id, expected) => {
+          const m = (window.cotillaApp.messages.get("main") || []).find((x) => x.id === id);
+          return !!m && m.edited && m.text === expected && (document.querySelector("main")?.innerText || "").includes(expected);
+        },
+        { timeout: 12000 },
+        svelteMsg1ID,
+        msg1Edited
+      ),
+      p3.waitForFunction(
+        (id, expected) => {
+          const m = (window.cotillaApp.messages.get("main") || []).find((x) => x.id === id);
+          return !!m && m.edited && m.text === expected && (document.querySelector("main")?.innerText || "").includes(expected);
+        },
+        { timeout: 12000 },
+        svelteMsg1ID,
+        msg1Edited
+      ),
+    ]);
+    const svelteMsg2ID = await p2.evaluate((t) => (window.cotillaApp.messages.get("main") || []).find((m) => m.text === t)?.id || "", msg2);
+    await p2.evaluate((id) => window.cotillaApp.deleteMessage("main", id), svelteMsg2ID);
+    await Promise.all([
+      p1.waitForFunction(
+        (id, oldTxt) => {
+          const m = (window.cotillaApp.messages.get("main") || []).find((x) => x.id === id);
+          const body = document.querySelector("main")?.innerText || "";
+          return !!m && m.deleted && body.includes("Message deleted") && !body.includes(oldTxt);
+        },
+        { timeout: 12000 },
+        svelteMsg2ID,
+        msg2
+      ),
+      p3.waitForFunction(
+        (id, oldTxt) => {
+          const m = (window.cotillaApp.messages.get("main") || []).find((x) => x.id === id);
+          const body = document.querySelector("main")?.innerText || "";
+          return !!m && m.deleted && body.includes("Message deleted") && !body.includes(oldTxt);
+        },
+        { timeout: 12000 },
+        svelteMsg2ID,
+        msg2
+      ),
+    ]);
+    logPass("3-peer Svelte Web -> Web group edit & delete tombstone verified.");
+
     // Multi-line composer check: Shift+Enter adds newline without sending; plain Enter sends; bubble preserves line breaks.
     const multiLineA = `MultiLine-A-${Date.now()}`;
     const multiLineB = `MultiLine-B-${Date.now()}`;
@@ -548,11 +598,35 @@ async function runSvelteE2E() {
     const dmSecret = `Svelte-DM-Secret-${Date.now()}`;
     await sendSvelteChat(p1, dmSecret);
     await waitSvelteMessage(p2, dmSecret, 15000);
+    // Web -> Web 1:1 DM edit & delete
+    const dmSecretID = await p1.evaluate((peer, t) => (window.cotillaApp.messages.get(peer) || []).find((m) => m.text === t)?.id || "", p2Addr, dmSecret);
+    const dmSecretEdited = `${dmSecret} [dm-edited]`;
+    await p1.evaluate((peer, id, next) => window.cotillaApp.editMessage(peer, id, next), p2Addr, dmSecretID, dmSecretEdited);
+    await p2.waitForFunction(
+      (peer, id, expected) => {
+        const m = (window.cotillaApp.messages.get(peer) || []).find((x) => x.id === id);
+        return !!m && m.edited && m.text === expected && (document.querySelector("main")?.innerText || "").includes(expected);
+      },
+      { timeout: 12000 },
+      p1Addr,
+      dmSecretID,
+      dmSecretEdited
+    );
+    await p1.evaluate((peer, id) => window.cotillaApp.deleteMessage(peer, id), p2Addr, dmSecretID);
+    await p2.waitForFunction(
+      (peer, id) => {
+        const m = (window.cotillaApp.messages.get(peer) || []).find((x) => x.id === id);
+        return !!m && m.deleted && (document.querySelector("main")?.innerText || "").includes("Message deleted");
+      },
+      { timeout: 12000 },
+      p1Addr,
+      dmSecretID
+    );
     const p3SawDM = await p3.evaluate((s) => (document.querySelector("main")?.innerText || "").includes(s), dmSecret);
     if (p3SawDM) {
       logFail("Peer 3 unexpectedly saw private 1:1 DM between Peer 1 and Peer 2!");
     }
-    logPass("1:1 DM session isolation verified (Peer 3 cannot observe DM).");
+    logPass("1:1 DM session isolation, edit & delete verified (Peer 3 cannot observe DM).");
 
     // Switch back to Group Room, rotate epoch, and evict Peer 3
     await clickButtonByText(p1, "Group Room");
@@ -648,27 +722,92 @@ async function runSvelteE2E() {
     ]);
 
     const nativeMsg = `Native-Alice-to-Svelte-${Date.now()}`;
-    await postJSON(`${NATIVE_ALICE_URL}/send`, { text: nativeMsg });
+    const nativeSendRes = await postJSON(`${NATIVE_ALICE_URL}/send`, { text: nativeMsg });
     await Promise.all([
       waitSvelteMessage(mp1, nativeMsg, 15000, mObs1, "Mixed-Svelte-1"),
       waitSvelteMessage(mp2, nativeMsg, 15000, mObs2, "Mixed-Svelte-2"),
       waitSvelteMessage(mp3, nativeMsg, 15000, mObs3, "Mixed-Svelte-3"),
     ]);
 
+    // Pass A: Native edits -> Web checks; Native deletes -> Web checks
+    const nativeEdited = `${nativeMsg} [native-edited]`;
+    await postJSON(`${NATIVE_ALICE_URL}/message/edit`, { msg_id: nativeSendRes.msg_id, text: nativeEdited });
+    await Promise.all(
+      [mp1, mp2, mp3].map((p) =>
+        p.waitForFunction(
+          (id, expected) => {
+            const m = (window.cotillaApp.messages.get("main") || []).find((x) => x.id === id);
+            return !!m && m.edited && m.text === expected;
+          },
+          { timeout: 12000 },
+          nativeSendRes.msg_id,
+          nativeEdited
+        )
+      )
+    );
+    const nativeDelRes = await postJSON(`${NATIVE_ALICE_URL}/send`, { text: `Native-Alice-del-${Date.now()}` });
+    await Promise.all([mp1, mp2, mp3].map((p) => p.waitForFunction((id) => (window.cotillaApp.messages.get("main") || []).some((x) => x.id === id), { timeout: 12000 }, nativeDelRes.msg_id)));
+    await postJSON(`${NATIVE_ALICE_URL}/message/delete`, { msg_id: nativeDelRes.msg_id });
+    await Promise.all([mp1, mp2, mp3].map((p) => p.waitForFunction((id) => (window.cotillaApp.messages.get("main") || []).some((x) => x.id === id && x.deleted), { timeout: 12000 }, nativeDelRes.msg_id)));
+    logPass("Mixed-mesh Native -> Svelte Web edit & delete verified.");
+
     const svelteToNativeMsg = `Svelte-1-to-Native-${Date.now()}`;
     await sendSvelteChat(mp1, svelteToNativeMsg);
-    const nativeDeadline = Date.now() + 15000;
-    let nativeGotSvelte = false;
-    while (Date.now() < nativeDeadline) {
-      const msgs = await fetchJSON(`${NATIVE_BOB_URL}/messages`);
-      if (Array.isArray(msgs) && msgs.some((m) => m.text && m.text.includes(svelteToNativeMsg))) {
-        nativeGotSvelte = true;
-        break;
+    const svelteToNativeID = await mp1.evaluate((t) => (window.cotillaApp.messages.get("main") || []).find((m) => m.text === t)?.id || "", svelteToNativeMsg);
+    const waitNativeMsg = async (url, pred, desc) => {
+      const dl = Date.now() + 15000;
+      while (Date.now() < dl) {
+        const msgs = await fetchJSON(`${url}/messages`);
+        if (Array.isArray(msgs) && msgs.some(pred)) return;
+        await new Promise((r) => setTimeout(r, 250));
       }
-      await new Promise((r) => setTimeout(r, 250));
+      logFail(`Timed out waiting for ${desc}`);
+    };
+    await waitNativeMsg(NATIVE_BOB_URL, (m) => m.id === svelteToNativeID && m.text === svelteToNativeMsg, "Native Bob receives Svelte-1 message");
+    await waitNativeMsg(NATIVE_CHARLIE_URL, (m) => m.id === svelteToNativeID && m.text === svelteToNativeMsg, "Native Charlie receives Svelte-1 message");
+
+    // Pass B: Web edits -> Web & Native check; Web deletes -> Web & Native check
+    const svelteEdited = `${svelteToNativeMsg} [svelte-edited]`;
+    await mp1.evaluate((id, next) => window.cotillaApp.editMessage("main", id, next), svelteToNativeID, svelteEdited);
+    await Promise.all([
+      mp2.waitForFunction((id, exp) => (window.cotillaApp.messages.get("main") || []).some((x) => x.id === id && x.edited && x.text === exp), { timeout: 12000 }, svelteToNativeID, svelteEdited),
+      mp3.waitForFunction((id, exp) => (window.cotillaApp.messages.get("main") || []).some((x) => x.id === id && x.edited && x.text === exp), { timeout: 12000 }, svelteToNativeID, svelteEdited),
+      waitNativeMsg(NATIVE_BOB_URL, (m) => m.id === svelteToNativeID && m.edited && m.text === svelteEdited, "Native Bob observes Svelte-1 edit"),
+    ]);
+
+    const svelteDelMsg = `Svelte-1-del-${Date.now()}`;
+    await sendSvelteChat(mp1, svelteDelMsg);
+    const svelteDelID = await mp1.evaluate((t) => (window.cotillaApp.messages.get("main") || []).find((m) => m.text === t)?.id || "", svelteDelMsg);
+    await waitNativeMsg(NATIVE_BOB_URL, (m) => m.id === svelteDelID, "Native Bob receives Svelte-1 delete target");
+    await mp1.evaluate((id) => window.cotillaApp.deleteMessage("main", id), svelteDelID);
+    await Promise.all([
+      mp2.waitForFunction((id) => (window.cotillaApp.messages.get("main") || []).some((x) => x.id === id && x.deleted), { timeout: 12000 }, svelteDelID),
+      waitNativeMsg(NATIVE_BOB_URL, (m) => m.id === svelteDelID && m.deleted && m.text === "", "Native Bob observes Svelte-1 delete"),
+    ]);
+
+    // Pass C: Reconnect tombstone catch-up (Web edits/deletes while Native Charlie is offline)
+    await postJSON(`${NATIVE_CHARLIE_URL}/disconnect`, {});
+    await new Promise((r) => setTimeout(r, 300));
+    await mp1.evaluate((id) => window.cotillaApp.deleteMessage("main", id), svelteToNativeID);
+    const offlineWebEditOrig = `Svelte-offline-edit-${Date.now()}`;
+    await sendSvelteChat(mp1, offlineWebEditOrig);
+    const offlineWebEditID = await mp1.evaluate((t) => (window.cotillaApp.messages.get("main") || []).find((m) => m.text === t)?.id || "", offlineWebEditOrig);
+    const offlineWebEdited = `${offlineWebEditOrig} [edited-while-charlie-offline]`;
+    await mp1.evaluate((id, next) => window.cotillaApp.editMessage("main", id, next), offlineWebEditID, offlineWebEdited);
+    const offlineWebPurged = `Svelte-offline-purged-${Date.now()}`;
+    await sendSvelteChat(mp1, offlineWebPurged);
+    const offlineWebPurgedID = await mp1.evaluate((t) => (window.cotillaApp.messages.get("main") || []).find((m) => m.text === t)?.id || "", offlineWebPurged);
+    await mp1.evaluate((id) => window.cotillaApp.deleteMessage("main", id), offlineWebPurgedID);
+    await waitNativeMsg(NATIVE_BOB_URL, (m) => m.id === offlineWebEditID && m.edited && m.text === offlineWebEdited, "Native Bob observes offline edit");
+
+    await postJSON(`${NATIVE_CHARLIE_URL}/reconnect`, {});
+    await waitNativeMsg(NATIVE_CHARLIE_URL, (m) => m.id === svelteToNativeID && m.deleted && m.text === "", "Native Charlie tombstones pre-drop Svelte message on reconnect");
+    await waitNativeMsg(NATIVE_CHARLIE_URL, (m) => m.id === offlineWebEditID && m.edited && m.text === offlineWebEdited, "Native Charlie catches up offline-edited Svelte message on reconnect");
+    const charlieMsgsAfter = await fetchJSON(`${NATIVE_CHARLIE_URL}/messages`);
+    if (Array.isArray(charlieMsgsAfter) && charlieMsgsAfter.some((m) => m.text && m.text.includes(offlineWebPurged))) {
+      logFail("Native Charlie unexpectedly received purged offline-deleted Svelte message plaintext!");
     }
-    if (!nativeGotSvelte) logFail("Native Bob did not receive message from Svelte-1!");
-    logPass("Bidirectional chat verified across 3 Svelte Chromium + 3 Native Go clients (6-peer mixed mesh).");
+    logPass("Bidirectional chat, Web<->Native edit/delete & reconnect tombstone catch-up verified (6-peer mixed mesh).");
 
     // Mixed-mesh SFrame A/V call across 3 Svelte + 3 Native Go
     const [beforeA, beforeB, beforeC] = await Promise.all([

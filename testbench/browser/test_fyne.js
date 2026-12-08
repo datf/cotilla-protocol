@@ -310,19 +310,63 @@ async function runFyneMixedMeshE2E() {
     ]);
     logPass("All 6 peers (3 Svelte + 3 Fyne) joined signed MLS room and converged to Epoch >= 6.");
 
-    // Bidirectional chat
+    // Bidirectional chat + Cross-Client Edit & Delete (Native -> Web, Web -> Web, Web -> Native)
     const fyneMsg = `Fyne-Alice-to-Svelte-${Date.now()}`;
-    await postJSON(`${FYNE_ALICE_URL}/send`, { text: fyneMsg });
+    const fyneSendRes = await postJSON(`${FYNE_ALICE_URL}/send`, { text: fyneMsg });
     await Promise.all([waitSvelteMessage(p1, fyneMsg), waitSvelteMessage(p2, fyneMsg), waitSvelteMessage(p3, fyneMsg)]);
 
-    const svelteMsg = `Svelte-1-to-Fyne-${Date.now()}`;
-    await sendSvelteChat(p1, svelteMsg);
+    // Pass A: Fyne Native edits -> Svelte Web checks; Fyne Native deletes -> Svelte Web checks
+    const fyneMsgEdited = `${fyneMsg} [fyne-edited]`;
+    await postJSON(`${FYNE_ALICE_URL}/message/edit`, { scope_id: "main", msg_id: fyneSendRes.msg_id, text: fyneMsgEdited });
     await Promise.all(
-      [FYNE_ALICE_URL, FYNE_BOB_URL, FYNE_CHARLIE_URL].map((u) =>
-        waitUntil(async () => (await fetchJSON(`${u}/messages`)).some((m) => m.text === svelteMsg), 15000, `${u} receives Svelte chat`)
+      [p1, p2, p3].map((p) =>
+        p.waitForFunction(
+          (id, exp) => (window.cotillaApp.messages.get("main") || []).some((m) => m.id === id && m.edited && m.text === exp),
+          { timeout: 15000 },
+          fyneSendRes.msg_id,
+          fyneMsgEdited
+        )
       )
     );
-    logPass("Bidirectional E2EE chat verified across 3 Svelte + 3 Fyne clients.");
+    const fyneDelRes = await postJSON(`${FYNE_ALICE_URL}/send`, { text: `Fyne-Alice-del-${Date.now()}` });
+    await Promise.all([p1, p2, p3].map((p) => p.waitForFunction((id) => (window.cotillaApp.messages.get("main") || []).some((m) => m.id === id), { timeout: 15000 }, fyneDelRes.msg_id)));
+    await postJSON(`${FYNE_ALICE_URL}/message/delete`, { scope_id: "main", msg_id: fyneDelRes.msg_id });
+    await Promise.all([p1, p2, p3].map((p) => p.waitForFunction((id) => (window.cotillaApp.messages.get("main") || []).some((m) => m.id === id && m.deleted), { timeout: 15000 }, fyneDelRes.msg_id)));
+
+    // Pass B: Svelte Web edits -> Svelte Web & Fyne Native check; Svelte Web deletes -> Svelte Web & Fyne Native check
+    const svelteMsg = `Svelte-1-to-Fyne-${Date.now()}`;
+    await sendSvelteChat(p1, svelteMsg);
+    const svelteMsgID = await p1.evaluate((t) => (window.cotillaApp.messages.get("main") || []).find((m) => m.text === t)?.id || "", svelteMsg);
+    await Promise.all(
+      [FYNE_ALICE_URL, FYNE_BOB_URL, FYNE_CHARLIE_URL].map((u) =>
+        waitUntil(async () => (await fetchJSON(`${u}/messages`)).some((m) => m.id === svelteMsgID && m.text === svelteMsg), 15000, `${u} receives Svelte chat`)
+      )
+    );
+    const svelteMsgEdited = `${svelteMsg} [svelte-edited]`;
+    await p1.evaluate((id, next) => window.cotillaApp.editMessage("main", id, next), svelteMsgID, svelteMsgEdited);
+    await Promise.all([
+      p2.waitForFunction((id, exp) => (window.cotillaApp.messages.get("main") || []).some((m) => m.id === id && m.edited && m.text === exp), { timeout: 15000 }, svelteMsgID, svelteMsgEdited),
+      p3.waitForFunction((id, exp) => (window.cotillaApp.messages.get("main") || []).some((m) => m.id === id && m.edited && m.text === exp), { timeout: 15000 }, svelteMsgID, svelteMsgEdited),
+      ...[FYNE_ALICE_URL, FYNE_BOB_URL, FYNE_CHARLIE_URL].map((u) =>
+        waitUntil(async () => (await fetchJSON(`${u}/messages`)).some((m) => m.id === svelteMsgID && m.edited && m.text === svelteMsgEdited), 15000, `${u} observes Svelte edit`)
+      ),
+    ]);
+    const svelteDelMsg = `Svelte-1-del-to-Fyne-${Date.now()}`;
+    await sendSvelteChat(p1, svelteDelMsg);
+    const svelteDelID = await p1.evaluate((t) => (window.cotillaApp.messages.get("main") || []).find((m) => m.text === t)?.id || "", svelteDelMsg);
+    await Promise.all(
+      [FYNE_ALICE_URL, FYNE_BOB_URL, FYNE_CHARLIE_URL].map((u) =>
+        waitUntil(async () => (await fetchJSON(`${u}/messages`)).some((m) => m.id === svelteDelID), 15000, `${u} receives Svelte delete target`)
+      )
+    );
+    await p1.evaluate((id) => window.cotillaApp.deleteMessage("main", id), svelteDelID);
+    await Promise.all([
+      p2.waitForFunction((id) => (window.cotillaApp.messages.get("main") || []).some((m) => m.id === id && m.deleted), { timeout: 15000 }, svelteDelID),
+      ...[FYNE_ALICE_URL, FYNE_BOB_URL, FYNE_CHARLIE_URL].map((u) =>
+        waitUntil(async () => (await fetchJSON(`${u}/messages`)).some((m) => m.id === svelteDelID && m.deleted && m.text === ""), 15000, `${u} observes Svelte delete`)
+      ),
+    ]);
+    logPass("Bidirectional E2EE chat, edit & delete verified across 3 Svelte + 3 Fyne clients.");
 
     // Cross-client on-demand attachment: Fyne-Alice shares -> Svelte-1 sees offer (no auto-download) & downloads
     const fyneFile = await postJSON(`${FYNE_ALICE_URL}/share-file`, {
@@ -381,14 +425,47 @@ async function runFyneMixedMeshE2E() {
 
     const dmFromSvelte = `Svelte1-to-FyneAlice-DM-${Date.now()}`;
     await sendSvelteChat(p1, dmFromSvelte);
+    const dmFromSvelteID = await p1.evaluate((peer, t) => (window.cotillaApp.messages.get(peer) || []).find((m) => m.text === t)?.id || "", addrs1["Fyne-Alice"], dmFromSvelte);
     await waitUntil(
-      async () => (await fetchJSON(`${FYNE_ALICE_URL}/dm/messages?peer=${p1Addr}`)).some((m) => m.text === dmFromSvelte),
+      async () => (await fetchJSON(`${FYNE_ALICE_URL}/dm/messages?peer=${p1Addr}`)).some((m) => m.id === dmFromSvelteID && m.text === dmFromSvelte),
       15000,
       "Fyne-Alice receives DM from Svelte-1"
     );
+    // Web -> Fyne DM edit & delete
+    const dmFromSvelteEdited = `${dmFromSvelte} [dm-edited]`;
+    await p1.evaluate((peer, id, next) => window.cotillaApp.editMessage(peer, id, next), addrs1["Fyne-Alice"], dmFromSvelteID, dmFromSvelteEdited);
+    await waitUntil(
+      async () => (await fetchJSON(`${FYNE_ALICE_URL}/dm/messages?peer=${p1Addr}`)).some((m) => m.id === dmFromSvelteID && m.edited && m.text === dmFromSvelteEdited),
+      15000,
+      "Fyne-Alice observes Svelte-1 DM edit"
+    );
+    await p1.evaluate((peer, id) => window.cotillaApp.deleteMessage(peer, id), addrs1["Fyne-Alice"], dmFromSvelteID);
+    await waitUntil(
+      async () => (await fetchJSON(`${FYNE_ALICE_URL}/dm/messages?peer=${p1Addr}`)).some((m) => m.id === dmFromSvelteID && m.deleted && m.text === ""),
+      15000,
+      "Fyne-Alice observes Svelte-1 DM delete"
+    );
+
     const dmReplyFyne = `FyneAlice-to-Svelte1-DM-${Date.now()}`;
-    await postJSON(`${FYNE_ALICE_URL}/dm/send`, { target: p1Addr, text: dmReplyFyne });
+    const dmReplyRes = await postJSON(`${FYNE_ALICE_URL}/dm/send`, { target: p1Addr, text: dmReplyFyne });
     await waitSvelteMessage(p1, dmReplyFyne, 15000);
+    // Fyne -> Web DM edit & delete
+    const dmReplyEdited = `${dmReplyFyne} [fyne-dm-edited]`;
+    await postJSON(`${FYNE_ALICE_URL}/message/edit`, { scope_id: p1Addr, msg_id: dmReplyRes.msg_id, text: dmReplyEdited });
+    await p1.waitForFunction(
+      (peer, id, exp) => (window.cotillaApp.messages.get(peer) || []).some((m) => m.id === id && m.edited && m.text === exp),
+      { timeout: 15000 },
+      addrs1["Fyne-Alice"],
+      dmReplyRes.msg_id,
+      dmReplyEdited
+    );
+    await postJSON(`${FYNE_ALICE_URL}/message/delete`, { scope_id: p1Addr, msg_id: dmReplyRes.msg_id });
+    await p1.waitForFunction(
+      (peer, id) => (window.cotillaApp.messages.get(peer) || []).some((m) => m.id === id && m.deleted),
+      { timeout: 15000 },
+      addrs1["Fyne-Alice"],
+      dmReplyRes.msg_id
+    );
 
     // Verify Fyne-Bob and Svelte-3 did not see the private DM
     const bobMsgs = await fetchJSON(`${FYNE_BOB_URL}/messages`);
@@ -651,9 +728,9 @@ async function runFyneMixedMeshE2E() {
       );
     await Promise.all([waitClassicMesh(wp1), waitClassicMesh(wp2), waitClassicMesh(wp3)]);
 
-    // Chat from Fyne -> Classic Web and Classic Web -> Fyne
+    // Chat + edit from Fyne -> Classic Web and Classic Web -> Fyne
     const classicMsg1 = `Fyne-to-ClassicWeb-${Date.now()}`;
-    await postJSON(`${FYNE_ALICE_URL}/send`, { text: classicMsg1 });
+    const classicFyneRes = await postJSON(`${FYNE_ALICE_URL}/send`, { text: classicMsg1 });
     await Promise.all(
       [wp1, wp2, wp3].map((p) =>
         p.waitForFunction(
@@ -663,19 +740,66 @@ async function runFyneMixedMeshE2E() {
         )
       )
     );
+    const classicMsg1Edited = `${classicMsg1} [fyne-edited]`;
+    await postJSON(`${FYNE_ALICE_URL}/message/edit`, { scope_id: "main", msg_id: classicFyneRes.msg_id, text: classicMsg1Edited });
+    await Promise.all(
+      [wp1, wp2, wp3].map((p) =>
+        p.waitForFunction(
+          (id, exp) => {
+            const li = document.querySelector(`#messages li[data-msg-id="${id}"]`);
+            return !!li && li.dataset.edited === "true" && (li.querySelector(".msg-body")?.textContent || "").includes(exp);
+          },
+          { timeout: 15000 },
+          classicFyneRes.msg_id,
+          classicMsg1Edited
+        )
+      )
+    );
 
-    // Transient disconnect/reconnect on Fyne-Charlie while Classic Web-1 sends a message
+    // Pre-drop Classic Web message confirmed on Fyne-Charlie, then deleted while Fyne-Charlie is offline
+    const preDropClassic = `ClassicWeb-pre-drop-del-${Date.now()}`;
+    await wp1.type("#chat-input", preDropClassic);
+    await wp1.click("#send-btn");
+    const preDropClassicID = await wp1.evaluate((t) => window.cotillaApp.getMessages("main").find((m) => m.text === t)?.id || "", preDropClassic);
+    await waitUntil(
+      async () => (await fetchJSON(`${FYNE_CHARLIE_URL}/messages`)).some((m) => m.id === preDropClassicID),
+      15000,
+      "Fyne-Charlie receives pre-drop Classic Web message"
+    );
+
+    // Transient disconnect/reconnect on Fyne-Charlie while Classic Web-1 deletes pre-drop msg, edits offline msg, and purges another
     await postJSON(`${FYNE_CHARLIE_URL}/disconnect`, {});
     await new Promise((r) => setTimeout(r, 300));
+    await wp1.evaluate((id) => window.cotillaApp.deleteMessage("main", id), preDropClassicID);
+
     const catchupMsg = `ClassicWeb-during-Fyne-blip-${Date.now()}`;
     await wp1.type("#chat-input", catchupMsg);
     await wp1.click("#send-btn");
+    const catchupMsgID = await wp1.evaluate((t) => window.cotillaApp.getMessages("main").find((m) => m.text === t)?.id || "", catchupMsg);
+    const catchupEdited = `${catchupMsg} [edited-offline]`;
+    await wp1.evaluate((id, next) => window.cotillaApp.editMessage("main", id, next), catchupMsgID, catchupEdited);
+
+    const purgedClassic = `ClassicWeb-purged-offline-${Date.now()}`;
+    await wp1.type("#chat-input", purgedClassic);
+    await wp1.click("#send-btn");
+    const purgedClassicID = await wp1.evaluate((t) => window.cotillaApp.getMessages("main").find((m) => m.text === t)?.id || "", purgedClassic);
+    await wp1.evaluate((id) => window.cotillaApp.deleteMessage("main", id), purgedClassicID);
+
     await postJSON(`${FYNE_CHARLIE_URL}/reconnect`, {});
     await waitUntil(
-      async () => (await fetchJSON(`${FYNE_CHARLIE_URL}/messages`)).some((m) => m.text === catchupMsg),
+      async () => (await fetchJSON(`${FYNE_CHARLIE_URL}/messages`)).some((m) => m.id === catchupMsgID && m.edited && m.text === catchupEdited),
       20000,
-      "Fyne-Charlie catches up Classic Web message after reconnect"
+      "Fyne-Charlie catches up edited Classic Web message after reconnect"
     );
+    await waitUntil(
+      async () => (await fetchJSON(`${FYNE_CHARLIE_URL}/messages`)).some((m) => m.id === preDropClassicID && m.deleted && m.text === ""),
+      20000,
+      "Fyne-Charlie tombstones pre-drop Classic Web message after reconnect"
+    );
+    const fyneCharlieMsgs = await fetchJSON(`${FYNE_CHARLIE_URL}/messages`);
+    if (fyneCharlieMsgs.some((m) => m.text && m.text.includes(purgedClassic))) {
+      logFail("Fyne-Charlie unexpectedly received purged offline-deleted Classic Web message plaintext!");
+    }
 
     // Classic Web-3 page refresh resilience in 6-client mixed mesh
     await wp3.goto(classicURL, { waitUntil: "networkidle0" });

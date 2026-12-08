@@ -175,9 +175,17 @@ function bindClientEvents() {
     renderSessionMessages();
   });
 
-  client.on("message", ({ author, text, ts }) => {
+  client.on("message", ({ msgID, author, text, ts }) => {
     console.log(`[Cotilla] received message from ${short(author)}: ${text}`);
-    appendMessage(author, text, ts, false);
+    appendMessage(author, text, ts, false, "main", msgID || "");
+  });
+
+  client.on("messageEdited", ({ targetMsgID, text }) => {
+    applyMessageEdit("main", targetMsgID, text);
+  });
+
+  client.on("messageDeleted", ({ targetMsgID }) => {
+    applyMessageDelete("main", targetMsgID);
   });
 
   client.on("attachmentOffer", ({ meta }) => {
@@ -251,8 +259,16 @@ function bindClientEvents() {
     }
   });
 
-  client.on("dmMessage", ({ author, text, ts }) => {
-    appendMessage(author, text, ts || Date.now(), false, author);
+  client.on("dmMessage", ({ msgID, author, text, ts }) => {
+    appendMessage(author, text, ts || Date.now(), false, author, msgID || "");
+  });
+
+  client.on("dmMessageEdited", ({ author, targetMsgID, text }) => {
+    applyMessageEdit(author, targetMsgID, text);
+  });
+
+  client.on("dmMessageDeleted", ({ author, targetMsgID }) => {
+    applyMessageDelete(author, targetMsgID);
   });
 
   client.on("peerLeft", ({ addr }) => {
@@ -460,19 +476,25 @@ function renderSessionMessages() {
   if (!session) return;
   for (const item of session.messages) {
     if (item.type === "msg") {
-      appendMessageToDOM(item.author, item.text, item.ts, item.mine);
+      appendMessageToDOM(item.author, item.text, item.ts, item.mine, item);
     } else if (item.type === "attach") {
       appendAttachmentToDOM(item.meta, item.blobUrl, item.mine, item.isOffer);
     }
   }
 }
 
-function appendMessageToDOM(author, text, ts, mine) {
+function appendMessageToDOM(author, text, ts, mine, item) {
   const ul = $("messages");
   const li = document.createElement("li");
   if (mine || (state.me && author === state.me.address)) {
     li.classList.add("mine");
   }
+  const msgID = item?.id || "";
+  const edited = !!item?.edited;
+  const deleted = !!item?.deleted;
+  if (msgID) li.dataset.msgId = msgID;
+  if (edited) li.dataset.edited = "true";
+  if (deleted) li.dataset.deleted = "true";
 
   const timeStr = new Date(ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
   const metaDiv = document.createElement("div");
@@ -483,12 +505,18 @@ function appendMessageToDOM(author, text, ts, mine) {
   metaDiv.appendChild(strong);
 
   const timeSpan = document.createElement("span");
-  timeSpan.textContent = timeStr;
+  timeSpan.textContent = edited && !deleted ? `${timeStr} (edited)` : timeStr;
   metaDiv.appendChild(timeSpan);
 
   const bodyDiv = document.createElement("div");
   bodyDiv.className = "msg-body";
-  bodyDiv.textContent = text;
+  if (deleted) {
+    bodyDiv.style.fontStyle = "italic";
+    bodyDiv.style.opacity = "0.65";
+    bodyDiv.textContent = "Message deleted";
+  } else {
+    bodyDiv.textContent = text;
+  }
 
   li.appendChild(metaDiv);
   li.appendChild(bodyDiv);
@@ -496,7 +524,7 @@ function appendMessageToDOM(author, text, ts, mine) {
   ul.scrollTop = ul.scrollHeight;
 }
 
-function appendMessage(author, text, ts, mine, targetSession) {
+function appendMessage(author, text, ts, mine, targetSession, msgID) {
   const sessKey = targetSession || state.activeSession || "main";
   if (!state.sessions[sessKey]) {
     state.sessions[sessKey] = {
@@ -505,11 +533,44 @@ function appendMessage(author, text, ts, mine, targetSession) {
       messages: [],
     };
   }
-  state.sessions[sessKey].messages.push({ type: "msg", author, text, ts, mine });
+  if (msgID && state.sessions[sessKey].messages.some((m) => m.type === "msg" && m.id === msgID)) {
+    return;
+  }
+  const item = { type: "msg", id: msgID || "", author, text, ts, mine, edited: false, deleted: false };
+  state.sessions[sessKey].messages.push(item);
 
   if (sessKey === state.activeSession) {
-    appendMessageToDOM(author, text, ts, mine);
+    appendMessageToDOM(author, text, ts, mine, item);
   }
+}
+
+function applyMessageEdit(targetSession, targetMsgID, newText) {
+  const sessKey = targetSession || "main";
+  const sess = state.sessions[sessKey];
+  if (!sess || !targetMsgID) return false;
+  const item = sess.messages.find((m) => m.type === "msg" && m.id === targetMsgID);
+  if (!item || item.deleted) return false;
+  item.text = newText;
+  item.edited = true;
+  if (sessKey === state.activeSession) {
+    renderSessionMessages();
+  }
+  return true;
+}
+
+function applyMessageDelete(targetSession, targetMsgID) {
+  const sessKey = targetSession || "main";
+  const sess = state.sessions[sessKey];
+  if (!sess || !targetMsgID) return false;
+  const item = sess.messages.find((m) => m.type === "msg" && m.id === targetMsgID);
+  if (!item) return false;
+  item.text = "";
+  item.edited = false;
+  item.deleted = true;
+  if (sessKey === state.activeSession) {
+    renderSessionMessages();
+  }
+  return true;
 }
 
 function addDMSession(peer, roomID, roomKey) {
@@ -1528,7 +1589,7 @@ function setupUI() {
       try {
         const res = client.sendMessage(text);
         console.log(`[Cotilla] sent message '${text}' (res: ${JSON.stringify(res)})`);
-        appendMessage(state.me.address, text, Date.now(), true);
+        appendMessage(state.me.address, text, res?.timestamp || Date.now(), true, "main", res?.msg_id || "");
       } catch (err) {
         appendMessage("system", `Failed to send message: ${err.message || err}`, Date.now(), false);
         return;
@@ -1537,8 +1598,8 @@ function setupUI() {
       const sess = state.sessions[state.activeSession];
       if (sess) {
         try {
-          client.sendDMMessage(sess.peer, sess.roomID, sess.roomKey, text);
-          appendMessage(state.me.address, text, Date.now(), true, sess.peer);
+          const res = client.sendDMMessage(sess.peer, sess.roomID, sess.roomKey, text);
+          appendMessage(state.me.address, text, res?.timestamp || Date.now(), true, sess.peer, res?.msg_id || "");
         } catch (err) {
           appendMessage("system", `Failed to send DM: ${err.message || err}`, Date.now(), false, sess.peer);
           return;
@@ -1546,6 +1607,35 @@ function setupUI() {
       }
     }
     input.value = "";
+  };
+
+  window.cotillaApp = {
+    editMessage(scopeID, targetMsgID, newText) {
+      const scope = scopeID || state.activeSession || "main";
+      if (scope === "main") {
+        client.editMessage(targetMsgID, newText);
+        return applyMessageEdit("main", targetMsgID, newText);
+      }
+      const sess = state.sessions[scope];
+      if (!sess) return false;
+      client.editDMMessage(sess.peer, sess.roomID, targetMsgID, newText);
+      return applyMessageEdit(scope, targetMsgID, newText);
+    },
+    deleteMessage(scopeID, targetMsgID) {
+      const scope = scopeID || state.activeSession || "main";
+      if (scope === "main") {
+        client.deleteMessage(targetMsgID);
+        return applyMessageDelete("main", targetMsgID);
+      }
+      const sess = state.sessions[scope];
+      if (!sess) return false;
+      client.deleteDMMessage(sess.peer, sess.roomID, targetMsgID);
+      return applyMessageDelete(scope, targetMsgID);
+    },
+    getMessages(scopeID) {
+      const scope = scopeID || state.activeSession || "main";
+      return (state.sessions[scope]?.messages || []).filter((m) => m.type === "msg");
+    },
   };
 
   $("file-input").onchange = async (e) => {

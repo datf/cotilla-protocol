@@ -22,9 +22,12 @@ import (
 )
 
 type ReceivedMessage struct {
+	ID        string `json:"id"`
 	Author    string `json:"author"`
 	Text      string `json:"text"`
 	Timestamp int64  `json:"timestamp"`
+	Edited    bool   `json:"edited,omitempty"`
+	Deleted   bool   `json:"deleted,omitempty"`
 }
 
 type ReceivedAttachment struct {
@@ -77,14 +80,31 @@ func (t *filterTransport) Unblock(peer string) {
 	delete(t.blocked, peer)
 }
 
+func (t *filterTransport) SetBase(p *rtc.PionTransport) {
+	t.mu.Lock()
+	t.base = p
+	t.mu.Unlock()
+}
+
+func (t *filterTransport) getBase() *rtc.PionTransport {
+	t.mu.RLock()
+	p := t.base
+	t.mu.RUnlock()
+	return p
+}
+
 func (t *filterTransport) Send(addr string, data []byte) error {
 	t.mu.RLock()
 	isBlocked := t.blocked[addr]
+	base := t.base
 	t.mu.RUnlock()
 	if isBlocked {
 		return fmt.Errorf("transport: direct connection to %s is blocked (simulated firewall)", addr)
 	}
-	return t.base.Send(addr, data)
+	if base == nil {
+		return fmt.Errorf("transport: no base transport")
+	}
+	return base.Send(addr, data)
 }
 
 func (t *filterTransport) Broadcast(data []byte) {
@@ -94,7 +114,11 @@ func (t *filterTransport) Broadcast(data []byte) {
 }
 
 func (t *filterTransport) Peers() []string {
-	all := t.base.Peers()
+	base := t.getBase()
+	if base == nil {
+		return nil
+	}
+	all := base.Peers()
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 	var out []string
@@ -107,42 +131,42 @@ func (t *filterTransport) Peers() []string {
 }
 
 func (t *filterTransport) ClosePeer(addr string) {
-	if t.base != nil {
-		t.base.ClosePeer(addr)
+	if base := t.getBase(); base != nil {
+		base.ClosePeer(addr)
 	}
 }
 
 func (t *filterTransport) CreateOffer(peerAddr string) (string, error) {
-	if t.base != nil {
-		return t.base.CreateOffer(peerAddr)
+	if base := t.getBase(); base != nil {
+		return base.CreateOffer(peerAddr)
 	}
 	return "", fmt.Errorf("no base transport")
 }
 
 func (t *filterTransport) AcceptOffer(peerAddr, offerSDP string) (string, error) {
-	if t.base != nil {
-		return t.base.AcceptOffer(peerAddr, offerSDP)
+	if base := t.getBase(); base != nil {
+		return base.AcceptOffer(peerAddr, offerSDP)
 	}
 	return "", fmt.Errorf("no base transport")
 }
 
 func (t *filterTransport) AcceptAnswer(peerAddr, answerSDP string) error {
-	if t.base != nil {
-		return t.base.AcceptAnswer(peerAddr, answerSDP)
+	if base := t.getBase(); base != nil {
+		return base.AcceptAnswer(peerAddr, answerSDP)
 	}
 	return fmt.Errorf("no base transport")
 }
 
 func (t *filterTransport) HasActiveOrPending(addr string) bool {
-	if t.base != nil {
-		return t.base.HasActiveOrPending(addr)
+	if base := t.getBase(); base != nil {
+		return base.HasActiveOrPending(addr)
 	}
 	return false
 }
 
 func (t *filterTransport) PendingLocalOffer(addr string) string {
-	if t.base != nil {
-		return t.base.PendingLocalOffer(addr)
+	if base := t.getBase(); base != nil {
+		return base.PendingLocalOffer(addr)
 	}
 	return ""
 }
@@ -398,12 +422,25 @@ func (a *ClientApp) initNode() {
 			_ = json.Unmarshal(plaintext, &chat)
 			a.mu.Lock()
 			a.messages = append(a.messages, ReceivedMessage{
+				ID:        env.ID(),
 				Author:    env.AuthorPubKey,
 				Text:      chat.Text,
 				Timestamp: env.Timestamp,
 			})
 			a.mu.Unlock()
 			log.Printf("[%s] received message from %s: %s", a.name, env.AuthorPubKey[:8], chat.Text)
+		},
+		OnMessageEdit: func(env *cot.Envelope, targetMsgID, newText string) {
+			a.mu.Lock()
+			applyEditLocked(a.messages, targetMsgID, newText)
+			a.mu.Unlock()
+			log.Printf("[%s] message %s edited by %s: %s", a.name, shortID(targetMsgID), env.AuthorPubKey[:8], newText)
+		},
+		OnMessageDelete: func(env *cot.Envelope, targetMsgID string) {
+			a.mu.Lock()
+			applyDeleteLocked(a.messages, targetMsgID)
+			a.mu.Unlock()
+			log.Printf("[%s] message %s deleted by %s", a.name, shortID(targetMsgID), env.AuthorPubKey[:8])
 		},
 		OnAttachmentOffer: func(meta *cot.AttachmentMeta) {
 			a.mu.Lock()
@@ -540,12 +577,25 @@ func (a *ClientApp) initDMSession(dmPeer, roomID, keyStr string) error {
 			_ = json.Unmarshal(plaintext, &chat)
 			a.mu.Lock()
 			a.dmMessages = append(a.dmMessages, ReceivedMessage{
+				ID:        env.ID(),
 				Author:    env.AuthorPubKey,
 				Text:      chat.Text,
 				Timestamp: env.Timestamp,
 			})
 			a.mu.Unlock()
 			log.Printf("[%s] received DM message from %s: %s", a.name, env.AuthorPubKey[:8], chat.Text)
+		},
+		OnMessageEdit: func(env *cot.Envelope, targetMsgID, newText string) {
+			a.mu.Lock()
+			applyEditLocked(a.dmMessages, targetMsgID, newText)
+			a.mu.Unlock()
+			log.Printf("[%s] DM message %s edited by %s: %s", a.name, shortID(targetMsgID), env.AuthorPubKey[:8], newText)
+		},
+		OnMessageDelete: func(env *cot.Envelope, targetMsgID string) {
+			a.mu.Lock()
+			applyDeleteLocked(a.dmMessages, targetMsgID)
+			a.mu.Unlock()
+			log.Printf("[%s] DM message %s deleted by %s", a.name, shortID(targetMsgID), env.AuthorPubKey[:8])
 		},
 	})
 
@@ -637,40 +687,97 @@ func (a *ClientApp) handleDMSignalPayload(from string, s signalPayload) {
 	}
 }
 
+func applyEditLocked(msgs []ReceivedMessage, targetMsgID, newText string) {
+	for i := range msgs {
+		if msgs[i].ID == targetMsgID && !msgs[i].Deleted {
+			msgs[i].Text = newText
+			msgs[i].Edited = true
+			return
+		}
+	}
+}
+
+func applyDeleteLocked(msgs []ReceivedMessage, targetMsgID string) {
+	for i := range msgs {
+		if msgs[i].ID == targetMsgID {
+			msgs[i].Text = ""
+			msgs[i].Edited = false
+			msgs[i].Deleted = true
+			return
+		}
+	}
+}
+
 func (a *ClientApp) disconnect() {
 	a.mu.Lock()
 	a.disconnected = true
 	a.gatewayAddr = ""
-	supCancel := a.supervisorCancel
-	a.supervisorCancel = nil
 	node := a.node
-	media := a.media
-	a.media = nil
+	tr := a.transport
+	oldPion := a.pion
+	oldDMPion := a.dmPion
+	a.pion = nil
+	a.dmPion = nil
 	a.mu.Unlock()
 
-	if supCancel != nil {
-		supCancel()
+	if tr != nil {
+		tr.SetBase(nil)
 	}
-	if media != nil {
-		media.Close()
+	if oldPion != nil {
+		if node != nil {
+			for _, p := range oldPion.Peers() {
+				node.RemovePeer(p)
+			}
+		}
+		oldPion.Close()
 	}
-	if node != nil {
-		node.StopMeshSupervisor()
-	}
-	if a.pion != nil {
-		a.pion.Close()
-	}
-	if a.dmPion != nil {
-		a.dmPion.Close()
+	if oldDMPion != nil {
+		oldDMPion.Close()
 	}
 }
 
 func (a *ClientApp) reconnect() error {
 	a.disconnect()
+
+	a.mu.RLock()
+	node := a.node
+	tr := a.transport
+	a.mu.RUnlock()
+	if node == nil || tr == nil {
+		a.mu.Lock()
+		a.disconnected = false
+		a.mu.Unlock()
+		a.initNode()
+		return a.connectSignaling()
+	}
+
+	pion := rtc.New(a.id.Address(), nil, func(from string, data []byte) {
+		node.HandleWire(from, data)
+	})
+	pion.OnOpen(func(addr string) {
+		log.Printf("[%s] direct WebRTC DataChannel opened with %s", a.name, addr[:8])
+		node.AddPeer(addr)
+		if node.IsGatewayPeer(addr) {
+			go node.QueryPeers()
+			return
+		}
+		go node.BroadcastPeerInfo()
+		go func() {
+			_ = node.JoinChannel(a.roomID)
+			_ = node.RequestCatchUp()
+		}()
+	})
+	pion.OnClose(func(addr string) {
+		log.Printf("[%s] direct WebRTC DataChannel closed with %s", a.name, addr[:8])
+		node.RemovePeer(addr)
+	})
+
+	tr.SetBase(pion)
 	a.mu.Lock()
+	a.pion = pion
 	a.disconnected = false
 	a.mu.Unlock()
-	a.initNode()
+
 	return a.connectSignaling()
 }
 
@@ -765,6 +872,71 @@ func (a *ClientApp) handleMessages(w http.ResponseWriter, r *http.Request) {
 	defer a.mu.RUnlock()
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(a.messages)
+}
+
+func (a *ClientApp) handleMessageEdit(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		ScopeID string `json:"scope_id"`
+		MsgID   string `json:"msg_id"`
+		Text    string `json:"text"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	a.mu.RLock()
+	targetNode := a.node
+	isDM := body.ScopeID != "" && body.ScopeID != "main"
+	if isDM {
+		targetNode = a.dmNode
+	}
+	a.mu.RUnlock()
+	if targetNode == nil {
+		http.Error(w, "node not initialized", http.StatusBadRequest)
+		return
+	}
+	env, err := targetNode.EditMessage(body.MsgID, body.Text)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]string{
+		"status": "edited",
+		"msg_id": env.ID(),
+	})
+}
+
+func (a *ClientApp) handleMessageDelete(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		ScopeID string `json:"scope_id"`
+		MsgID   string `json:"msg_id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	a.mu.RLock()
+	targetNode := a.node
+	isDM := body.ScopeID != "" && body.ScopeID != "main"
+	if isDM {
+		targetNode = a.dmNode
+	}
+	a.mu.RUnlock()
+	if targetNode == nil {
+		http.Error(w, "node not initialized", http.StatusBadRequest)
+		return
+	}
+	env, err := targetNode.DeleteMessage(body.MsgID)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]string{
+		"status": "deleted",
+		"msg_id": env.ID(),
+	})
 }
 
 func (a *ClientApp) handleShareFile(w http.ResponseWriter, r *http.Request) {
@@ -1019,6 +1191,55 @@ func (a *ClientApp) handleDmMessages(w http.ResponseWriter, r *http.Request) {
 	defer a.mu.RUnlock()
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(a.dmMessages)
+}
+
+func (a *ClientApp) handleDmEdit(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		MsgID string `json:"msg_id"`
+		Text  string `json:"text"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	a.mu.RLock()
+	dmNode := a.dmNode
+	a.mu.RUnlock()
+	if dmNode == nil {
+		http.Error(w, "no active DM session", http.StatusBadRequest)
+		return
+	}
+	env, err := dmNode.EditMessage(body.MsgID, body.Text)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]string{"status": "edited", "msg_id": env.ID()})
+}
+
+func (a *ClientApp) handleDmDelete(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		MsgID string `json:"msg_id"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	a.mu.RLock()
+	dmNode := a.dmNode
+	a.mu.RUnlock()
+	if dmNode == nil {
+		http.Error(w, "no active DM session", http.StatusBadRequest)
+		return
+	}
+	env, err := dmNode.DeleteMessage(body.MsgID)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]string{"status": "deleted", "msg_id": env.ID()})
 }
 
 func (a *ClientApp) resolveCallScope(reqScope string, forceDM bool) (string, bool, *cot.Node, *rtc.CallMediaTransport) {
@@ -1308,6 +1529,8 @@ func main() {
 	mux.HandleFunc("/status", app.handleStatus)
 	mux.HandleFunc("/send", app.handleSend)
 	mux.HandleFunc("/messages", app.handleMessages)
+	mux.HandleFunc("/message/edit", app.handleMessageEdit)
+	mux.HandleFunc("/message/delete", app.handleMessageDelete)
 	mux.HandleFunc("/share-file", app.handleShareFile)
 	mux.HandleFunc("/attachments", app.handleAttachments)
 	mux.HandleFunc("/offers", app.handleOffers)
@@ -1324,6 +1547,8 @@ func main() {
 	mux.HandleFunc("/dm/accept", app.handleDmAccept)
 	mux.HandleFunc("/dm/send", app.handleDmSend)
 	mux.HandleFunc("/dm/messages", app.handleDmMessages)
+	mux.HandleFunc("/dm/edit", app.handleDmEdit)
+	mux.HandleFunc("/dm/delete", app.handleDmDelete)
 	mux.HandleFunc("/dm/call/join", app.makeCallJoinHandler(true))
 	mux.HandleFunc("/dm/call/leave", app.makeCallLeaveHandler(true))
 	mux.HandleFunc("/dm/call/send-media", app.makeCallSendMediaHandler(true))

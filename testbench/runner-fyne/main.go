@@ -52,22 +52,36 @@ func main() {
 	waitMeshAndEpoch(charlie, 2, 3)
 	pass("All 3 Fyne native clients formed direct WebRTC mesh, MLS Epoch >= 3, and transitioned UI to Workspace.")
 
-	// Step 2: Bidirectional Encrypted Group Chat
-	step("2/10", "Testing bidirectional E2EE group chat across 3 Fyne native clients...")
+	// Step 2: Bidirectional Encrypted Group Chat + Live Edit & Delete
+	step("2/10", "Testing bidirectional E2EE group chat, edit & delete across 3 Fyne native clients...")
 	msg1 := fmt.Sprintf("Fyne-Alice-hello-%d", time.Now().UnixMilli())
-	if err := postJSON(alice.URL+"/send", map[string]string{"text": msg1}, nil); err != nil {
+	var sendRes1 sendResp
+	if err := postJSON(alice.URL+"/send", map[string]string{"text": msg1}, &sendRes1); err != nil {
 		fatal("fyne-alice send failed: %v", err)
 	}
 	waitMessage(bob, msg1)
 	waitMessage(charlie, msg1)
 
+	msg1Edited := msg1 + " [edited]"
+	if err := postJSON(alice.URL+"/message/edit", map[string]string{"scope_id": "main", "msg_id": sendRes1.MsgID, "text": msg1Edited}, nil); err != nil {
+		fatal("fyne-alice edit failed: %v", err)
+	}
+	waitMessageEdited(bob, sendRes1.MsgID, msg1Edited)
+	waitMessageEdited(charlie, sendRes1.MsgID, msg1Edited)
+
 	msg2 := fmt.Sprintf("Fyne-Bob-reply-%d", time.Now().UnixMilli())
-	if err := postJSON(bob.URL+"/send", map[string]string{"text": msg2}, nil); err != nil {
+	var sendRes2 sendResp
+	if err := postJSON(bob.URL+"/send", map[string]string{"text": msg2}, &sendRes2); err != nil {
 		fatal("fyne-bob send failed: %v", err)
 	}
 	waitMessage(alice, msg2)
 	waitMessage(charlie, msg2)
-	pass("Bidirectional E2EE group chat verified across all 3 Fyne clients.")
+	if err := postJSON(bob.URL+"/message/delete", map[string]string{"scope_id": "main", "msg_id": sendRes2.MsgID}, nil); err != nil {
+		fatal("fyne-bob delete failed: %v", err)
+	}
+	waitMessageDeleted(alice, sendRes2.MsgID)
+	waitMessageDeleted(charlie, sendRes2.MsgID)
+	pass("Bidirectional E2EE group chat, edit & delete verified across all 3 Fyne clients.")
 
 	// Step 3: On-Demand Unique-Seed Attachment + Swarm Failover when Uploader Leaves
 	step("3/10", "Testing on-demand 150 KB attachment (no auto-download) & swarm failover...")
@@ -146,29 +160,58 @@ func main() {
 	waitMeshAndEpoch(bob, 2, 3)
 	waitMeshAndEpoch(charlie, 2, 3)
 
-	// Step 4: Transient Network Drop & Ring-Buffer Catch-Up
-	step("4/10", "Testing transient network drop & in-memory ring-buffer catch-up on Fyne-Charlie...")
+	// Step 4: Transient Network Drop & Ring-Buffer Catch-Up (incl. Missed Edit & Delete Tombstones)
+	step("4/10", "Testing transient network drop, ring-buffer catch-up & missed edit/delete tombstones on Fyne-Charlie...")
+	preDropMsg := fmt.Sprintf("Fyne-pre-drop-delete-%d", time.Now().UnixNano())
+	var preDropRes sendResp
+	if err := postJSON(alice.URL+"/send", map[string]string{"text": preDropMsg}, &preDropRes); err != nil {
+		fatal("fyne-alice pre-drop send failed: %v", err)
+	}
+	waitMessage(bob, preDropMsg)
+	waitMessage(charlie, preDropMsg)
+
 	if err := postJSON(charlie.URL+"/disconnect", nil, nil); err != nil {
 		fatal("fyne-charlie disconnect failed: %v", err)
 	}
 	time.Sleep(300 * time.Millisecond)
 
+	// Delete pre-drop message while Charlie is offline.
+	if err := postJSON(alice.URL+"/message/delete", map[string]string{"scope_id": "main", "msg_id": preDropRes.MsgID}, nil); err != nil {
+		fatal("fyne-alice pre-drop delete failed: %v", err)
+	}
+	waitMessageDeleted(bob, preDropRes.MsgID)
+
 	offlineMsgs := make([]string, 5)
+	offlineIDs := make([]string, 5)
 	for i := range offlineMsgs {
 		offlineMsgs[i] = fmt.Sprintf("Fyne-offline-msg-%d-%d", i+1, time.Now().UnixNano())
-		if err := postJSON(alice.URL+"/send", map[string]string{"text": offlineMsgs[i]}, nil); err != nil {
+		var res sendResp
+		if err := postJSON(alice.URL+"/send", map[string]string{"text": offlineMsgs[i]}, &res); err != nil {
 			fatal("fyne-alice offline send %d failed: %v", i+1, err)
 		}
+		offlineIDs[i] = res.MsgID
 		time.Sleep(50 * time.Millisecond)
 	}
+	offlineEdited := offlineMsgs[1] + " [edited-offline]"
+	if err := postJSON(alice.URL+"/message/edit", map[string]string{"scope_id": "main", "msg_id": offlineIDs[1], "text": offlineEdited}, nil); err != nil {
+		fatal("fyne-alice offline edit failed: %v", err)
+	}
+	if err := postJSON(alice.URL+"/message/delete", map[string]string{"scope_id": "main", "msg_id": offlineIDs[2]}, nil); err != nil {
+		fatal("fyne-alice offline delete failed: %v", err)
+	}
+	waitMessageEdited(bob, offlineIDs[1], offlineEdited)
+	waitMessageDeleted(bob, offlineIDs[2])
 
 	if err := postJSON(charlie.URL+"/reconnect", nil, nil); err != nil {
 		fatal("fyne-charlie reconnect failed: %v", err)
 	}
-	for _, m := range offlineMsgs {
-		waitMessage(charlie, m)
-	}
-	pass("Fyne-Charlie reconnected and caught up on all 5 missed messages from ring buffer.")
+	waitMessage(charlie, offlineMsgs[0])
+	waitMessageEdited(charlie, offlineIDs[1], offlineEdited)
+	waitMessage(charlie, offlineMsgs[3])
+	waitMessage(charlie, offlineMsgs[4])
+	waitMessageDeleted(charlie, preDropRes.MsgID)
+	assertNoMessage(charlie, offlineMsgs[2], "")
+	pass("Fyne-Charlie caught up on missed messages, edited #2, tombstoned pre-drop msg, and never received purged #3.")
 
 	// Step 5: Peer-Assisted NAT Relaying in Group Channel
 	step("5/10", "Testing peer-assisted NAT relaying (direct link blocked between Alice & Charlie)...")
@@ -212,13 +255,23 @@ func main() {
 	}
 	pass("Fyne-Alice & Fyne-Bob established an isolated Noise_IK 1:1 DM session.")
 
-	// Step 7: Cryptographic & SFrame A/V Isolation (DM vs Group)
-	step("7/10", "Testing DM vs Group cryptographic chat & secondary WebRTC SFrame A/V isolation...")
+	// Step 7: Cryptographic & SFrame A/V Isolation (DM vs Group) + DM Edit & Delete
+	step("7/10", "Testing DM vs Group cryptographic chat, DM edit/delete & secondary WebRTC SFrame A/V isolation...")
 	dmSecret := fmt.Sprintf("FYNE_CONFIDENTIAL_DM_%d", time.Now().UnixMilli())
-	if err := postJSON(alice.URL+"/dm/send", map[string]string{"target": bobAddr, "text": dmSecret}, nil); err != nil {
+	var dmRes sendResp
+	if err := postJSON(alice.URL+"/dm/send", map[string]string{"target": bobAddr, "text": dmSecret}, &dmRes); err != nil {
 		fatal("fyne-alice dm/send failed: %v", err)
 	}
 	waitDMMessage(bob, aliceAddr, dmSecret)
+	dmSecretEdited := dmSecret + " [dm-edited]"
+	if err := postJSON(alice.URL+"/message/edit", map[string]string{"scope_id": bobAddr, "msg_id": dmRes.MsgID, "text": dmSecretEdited}, nil); err != nil {
+		fatal("fyne-alice dm edit failed: %v", err)
+	}
+	waitDMMessageEdited(bob, aliceAddr, dmRes.MsgID, dmSecretEdited)
+	if err := postJSON(alice.URL+"/message/delete", map[string]string{"scope_id": bobAddr, "msg_id": dmRes.MsgID}, nil); err != nil {
+		fatal("fyne-alice dm delete failed: %v", err)
+	}
+	waitDMMessageDeleted(bob, aliceAddr, dmRes.MsgID)
 	assertNoMessage(charlie, dmSecret, "")
 	assertNoMessage(bob, dmSecret, "")
 
