@@ -146,6 +146,15 @@ func TestMessageEditDeleteThreePeerMLSAndSecurity(t *testing.T) {
 	}
 
 	// 2. Alice edits her message -> Bob & Charlie receive OnMessageEdit.
+	waitCond(t, 2*time.Second, "bob and charlie receive original message", func() bool {
+		recB.mu.Lock()
+		bGot := recB.msgs[env1.ID()] == "hello mesh"
+		recB.mu.Unlock()
+		recC.mu.Lock()
+		cGot := recC.msgs[env1.ID()] == "hello mesh"
+		recC.mu.Unlock()
+		return bGot && cGot
+	})
 	time.Sleep(5 * time.Millisecond)
 	if _, err := alice.EditMessage(env1.ID(), "hello edited"); err != nil {
 		t.Fatalf("alice EditMessage: %v", err)
@@ -278,6 +287,12 @@ func TestMessageEditDeleteOutOfOrderAndReconnectSync(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	waitCond(t, 2*time.Second, "charlie receives msg2 before delete", func() bool {
+		recC.mu.Lock()
+		got := recC.msgs[msg2.ID()] == "ephemeral secret"
+		recC.mu.Unlock()
+		return got
+	})
 	delEnv, err := alice.DeleteMessage(msg2.ID())
 	if err != nil {
 		t.Fatal(err)
@@ -366,10 +381,22 @@ func TestDMMessageEditDeleteAndAuthorVerification(t *testing.T) {
 	if err != nil {
 		t.Fatalf("SendDMMessage: %v", err)
 	}
+	waitCond(t, 2*time.Second, "bob receives initial DM", func() bool {
+		dmMu.Lock()
+		n := len(gotB)
+		dmMu.Unlock()
+		return n == 1
+	})
 	time.Sleep(2 * time.Millisecond)
 	if _, err := nodeA.EditDMMessage(nodeB.Address(), dmRoomID, env1.ID(), "dm edited"); err != nil {
 		t.Fatalf("EditDMMessage: %v", err)
 	}
+	waitCond(t, 2*time.Second, "bob receives DM edit", func() bool {
+		dmMu.Lock()
+		n := len(gotB)
+		dmMu.Unlock()
+		return n == 2
+	})
 	// Bob attempts to forge an edit targeting Alice's DM message.
 	forgedPlain, _ := json.Marshal(ChatPayload{Type: ChatTypeEdit, TargetMsgID: env1.ID(), Text: "forged dm"})
 	forgedEnv, _ := NewEnvelope(nodeB.ID, dmRoomID, dmKey, forgedPlain)

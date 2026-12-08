@@ -785,7 +785,12 @@ async function runFyneMixedMeshE2E() {
     const purgedClassicID = await wp1.evaluate((t) => window.cotillaApp.getMessages("main").find((m) => m.text === t)?.id || "", purgedClassic);
     await wp1.evaluate((id) => window.cotillaApp.deleteMessage("main", id), purgedClassicID);
 
-    await postJSON(`${FYNE_CHARLIE_URL}/reconnect`, {});
+    try {
+      await postJSON(`${FYNE_CHARLIE_URL}/reconnect`, {});
+    } catch {
+      await new Promise((r) => setTimeout(r, 500));
+      await postJSON(`${FYNE_CHARLIE_URL}/reconnect`, {});
+    }
     await waitUntil(
       async () => (await fetchJSON(`${FYNE_CHARLIE_URL}/messages`)).some((m) => m.id === catchupMsgID && m.edited && m.text === catchupEdited),
       20000,
