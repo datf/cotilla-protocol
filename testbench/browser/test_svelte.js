@@ -573,7 +573,12 @@ async function runSvelteE2E() {
     const openMenuForPeer = async (page, shortAddr) => {
       const opened = await page.evaluate((short) => {
         const items = Array.from(document.querySelectorAll("aside li"));
-        const row = items.find((li) => (li.textContent || "").includes(short));
+        const row = items.find(
+          (li) =>
+            (li.textContent || "").includes(short) ||
+            (li.dataset.transportPub || "").startsWith(short) ||
+            (li.dataset.peerId || "").startsWith(short)
+        );
         if (!row) return false;
         const btn = row.querySelector('button[title="Member actions"]');
         if (!btn) return false;

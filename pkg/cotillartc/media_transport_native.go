@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
 	"sync"
 	"time"
 
@@ -18,9 +19,10 @@ import (
 )
 
 type callScopeState struct {
-	keyring    *cot.SFrameKeyring
-	audioTrack *webrtc.TrackLocalStaticSample
-	videoTrack *webrtc.TrackLocalStaticSample
+	keyring     *cot.SFrameKeyring
+	audioTrack  *webrtc.TrackLocalStaticSample
+	videoTrack  *webrtc.TrackLocalStaticSample
+	screenTrack *webrtc.TrackLocalStaticSample
 }
 
 const defaultCallPendingOfferTTL = 10 * time.Second
@@ -34,6 +36,7 @@ type callPeerConn struct {
 	stopCh       chan struct{}
 	audioSender  *webrtc.RTPSender
 	videoSender  *webrtc.RTPSender
+	screenSender *webrtc.RTPSender
 	pendingCands []webrtc.ICECandidateInit
 }
 
@@ -94,10 +97,19 @@ func (t *CallMediaTransport) getOrCreateScopeLocked(scopeID string) (*callScopeS
 	if err != nil {
 		return nil, err
 	}
+	screenTrack, err := webrtc.NewTrackLocalStaticSample(
+		webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeVP8, ClockRate: 90000},
+		"screen-"+shortScope(scopeID),
+		"cotilla-call-"+shortScope(scopeID),
+	)
+	if err != nil {
+		return nil, err
+	}
 	s := &callScopeState{
-		keyring:    cot.NewSFrameKeyring(),
-		audioTrack: audioTrack,
-		videoTrack: videoTrack,
+		keyring:     cot.NewSFrameKeyring(),
+		audioTrack:  audioTrack,
+		videoTrack:  videoTrack,
+		screenTrack: screenTrack,
 	}
 	t.scopes[scopeID] = s
 	return s, nil
@@ -242,18 +254,25 @@ func (t *CallMediaTransport) newCallPC(scopeID, peerAddr string) (*callPeerConn,
 		_ = pc.Close()
 		return nil, err
 	}
-
-	c := &callPeerConn{
-		pc:          pc,
-		createdAt:   time.Now(),
-		stopCh:      make(chan struct{}),
-		audioSender: audioSender,
-		videoSender: videoSender,
+	screenSender, err := pc.AddTrack(sc.screenTrack)
+	if err != nil {
+		_ = pc.Close()
+		return nil, err
 	}
 
-	// Drain sender RTCP so feedback packets don't block internal buffers; forward video PLI/FIR.
+	c := &callPeerConn{
+		pc:           pc,
+		createdAt:    time.Now(),
+		stopCh:       make(chan struct{}),
+		audioSender:  audioSender,
+		videoSender:  videoSender,
+		screenSender: screenSender,
+	}
+
+	// Drain sender RTCP so feedback packets don't block internal buffers; forward video/screen PLI/FIR.
 	go drainSenderRTCP(audioSender, c.stopCh, nil)
-	go drainSenderRTCP(videoSender, c.stopCh, func() { t.requestKeyFrame(scopeID) })
+	go drainSenderRTCP(videoSender, c.stopCh, func() { t.requestKeyFrame(scopeID, MediaKindVideo) })
+	go drainSenderRTCP(screenSender, c.stopCh, func() { t.requestKeyFrame(scopeID, MediaKindScreen) })
 
 	key := callPeerKey{ScopeID: scopeID, PeerAddr: peerAddr}
 	t.mu.Lock()
@@ -276,7 +295,8 @@ func (t *CallMediaTransport) newCallPC(scopeID, peerAddr string) (*callPeerConn,
 		t.mu.Unlock()
 
 		if state == webrtc.PeerConnectionStateConnected {
-			t.requestKeyFrame(scopeID)
+			t.requestKeyFrame(scopeID, MediaKindVideo)
+			t.requestKeyFrame(scopeID, MediaKindScreen)
 		}
 		if cb != nil {
 			cb(scopeID, peerAddr, state)
@@ -284,7 +304,8 @@ func (t *CallMediaTransport) newCallPC(scopeID, peerAddr string) (*callPeerConn,
 	})
 
 	pc.OnTrack(func(track *webrtc.TrackRemote, receiver *webrtc.RTPReceiver) {
-		go t.readRemoteTrack(scopeID, peerAddr, sc, track, c.stopCh)
+		mediaKind := resolveInboundMediaKind(pc, track, receiver)
+		go t.readRemoteTrack(scopeID, peerAddr, sc, track, mediaKind, c.stopCh)
 	})
 
 	return c, nil
@@ -319,14 +340,37 @@ func drainSenderRTCP(sender *webrtc.RTPSender, stopCh <-chan struct{}, onPLI fun
 	}
 }
 
-func (t *CallMediaTransport) readRemoteTrack(scopeID, peerAddr string, sc *callScopeState, track *webrtc.TrackRemote, stopCh <-chan struct{}) {
-	var kind string
+func resolveInboundMediaKind(pc *webrtc.PeerConnection, track *webrtc.TrackRemote, receiver *webrtc.RTPReceiver) string {
 	switch track.Kind() {
 	case webrtc.RTPCodecTypeAudio:
-		kind = MediaKindAudio
+		return MediaKindAudio
 	case webrtc.RTPCodecTypeVideo:
-		kind = MediaKindVideo
+		if strings.HasPrefix(track.ID(), "screen-") {
+			return MediaKindScreen
+		}
+		if pc != nil && receiver != nil {
+			videoIdx := 0
+			for _, tr := range pc.GetTransceivers() {
+				if tr == nil || tr.Kind() != webrtc.RTPCodecTypeVideo {
+					continue
+				}
+				if tr.Receiver() == receiver {
+					if videoIdx >= 1 || tr.Mid() == "2" {
+						return MediaKindScreen
+					}
+					return MediaKindVideo
+				}
+				videoIdx++
+			}
+		}
+		return MediaKindVideo
 	default:
+		return ""
+	}
+}
+
+func (t *CallMediaTransport) readRemoteTrack(scopeID, peerAddr string, sc *callScopeState, track *webrtc.TrackRemote, kind string, stopCh <-chan struct{}) {
+	if kind == "" {
 		return
 	}
 
@@ -386,7 +430,7 @@ func (t *CallMediaTransport) readRemoteTrack(scopeID, peerAddr string, sc *callS
 		}
 
 		prefixLen := 0
-		if kind == MediaKindVideo {
+		if kind == MediaKindVideo || kind == MediaKindScreen {
 			prefixLen = cot.VP8UnencryptedHeaderLen(encryptedFrame)
 		}
 		plaintext, kid, decErr := sc.keyring.DecryptWithPrefix(encryptedFrame, prefixLen, peerAddr)
@@ -561,9 +605,19 @@ func (t *CallMediaTransport) WriteAudioFrame(scopeID string, opusFrame []byte, d
 	return sc.audioTrack.WriteSample(media.Sample{Data: ct, Duration: duration})
 }
 
-// WriteVideoFrame SFrame-encrypts an encoded VP8 frame and writes it exclusively onto scopeID's
+// WriteVideoFrame SFrame-encrypts an encoded VP8 webcam frame and writes it exclusively onto scopeID's
 // secondary PeerConnections (fail-closed if no SFrame sender key is installed).
 func (t *CallMediaTransport) WriteVideoFrame(scopeID string, vp8Frame []byte, duration time.Duration) error {
+	return t.writeVideoTrackFrame(scopeID, MediaKindVideo, vp8Frame, duration)
+}
+
+// WriteScreenFrame SFrame-encrypts an encoded VP8 screen-share frame and writes it onto scopeID's
+// dedicated screen transceiver (fail-closed if no SFrame sender key is installed).
+func (t *CallMediaTransport) WriteScreenFrame(scopeID string, vp8Frame []byte, duration time.Duration) error {
+	return t.writeVideoTrackFrame(scopeID, MediaKindScreen, vp8Frame, duration)
+}
+
+func (t *CallMediaTransport) writeVideoTrackFrame(scopeID, mediaKind string, vp8Frame []byte, duration time.Duration) error {
 	if duration <= 0 {
 		duration = 33 * time.Millisecond
 	}
@@ -579,7 +633,11 @@ func (t *CallMediaTransport) WriteVideoFrame(scopeID string, vp8Frame []byte, du
 		return err
 	}
 	t.encVideo.Add(1)
-	return sc.videoTrack.WriteSample(media.Sample{Data: ct, Duration: duration})
+	track := sc.videoTrack
+	if mediaKind == MediaKindScreen {
+		track = sc.screenTrack
+	}
+	return track.WriteSample(media.Sample{Data: ct, Duration: duration})
 }
 
 // ClosePeer tears down ONLY the secondary media connection for (scopeID, peerAddr).

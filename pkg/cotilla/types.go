@@ -119,6 +119,7 @@ type InvitePayload struct {
 	Title           string             `json:"title,omitempty"`
 	SenderMasterPub string             `json:"sender_master_pub,omitempty"`
 	SenderCertChain *IdentityCertChain `json:"sender_cert_chain,omitempty"`
+	SenderProfile   *UserProfile       `json:"sender_profile,omitempty"`
 	CreatedAt       int64              `json:"created_at"`
 }
 

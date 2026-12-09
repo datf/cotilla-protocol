@@ -21,41 +21,42 @@ var (
 	protocolCfg = cot.DefaultConfig()
 	iceConfig   = rtc.STUNURLsToICEServers(rtc.DefaultSTUNURLs)
 
-	jsOnMessage            js.Value
-	jsOnMessageEdit        js.Value
-	jsOnMessageDelete      js.Value
-	jsOnAttachmentOffer    js.Value
-	jsOnAttachmentProgress js.Value
-	jsOnAttachment         js.Value
-	jsOnCallPresence       js.Value
-	jsOnCallSignal         js.Value
-	jsOnSFrameKeysUpdated  js.Value
-	jsOnCallPeerClosed     js.Value
-	jsOnDirectInvite       js.Value
-	jsOnInviteResponse     js.Value
-	jsOnPeerJoined         js.Value
-	jsOnPeerLeft           js.Value
-	jsOnPeerFailed         js.Value
-	jsOnOpen               js.Value
-	jsOnDMMessage          js.Value
-	jsOnDMMessageEdit      js.Value
-	jsOnDMMessageDelete    js.Value
-	jsOnMemberEvicted      js.Value
-	jsOnEpochCommit        js.Value
-	jsOnAnchorIntro        js.Value
-	jsOnAnchorDeficit      js.Value
-	jsOnAnchorSolicit      js.Value
-	jsOnChannelDiscovered  js.Value
-	jsOnAppManifest        js.Value
-	jsOnAppBundleReady     js.Value
-	jsOnBinaryMessage      js.Value
-	jsOnGroupProperties    js.Value
-	jsOnUserProfile        js.Value
-	jsOnAvatarReady        js.Value
-	jsOnPairingRequest     js.Value
-	jsOnPairingComplete    js.Value
-	jsOnDeviceRevoked      js.Value
-	jsOnAccountSyncUpdate  js.Value
+	jsOnMessage               js.Value
+	jsOnMessageEdit           js.Value
+	jsOnMessageDelete         js.Value
+	jsOnAttachmentOffer       js.Value
+	jsOnAttachmentProgress    js.Value
+	jsOnAttachment            js.Value
+	jsOnCallPresence          js.Value
+	jsOnCallSignal            js.Value
+	jsOnSFrameKeysUpdated     js.Value
+	jsOnCallPeerClosed        js.Value
+	jsOnDirectInvite          js.Value
+	jsOnInviteResponse        js.Value
+	jsOnPeerJoined            js.Value
+	jsOnPeerLeft              js.Value
+	jsOnPeerFailed            js.Value
+	jsOnOpen                  js.Value
+	jsOnDMMessage             js.Value
+	jsOnDMMessageEdit         js.Value
+	jsOnDMMessageDelete       js.Value
+	jsOnMemberEvicted         js.Value
+	jsOnEpochCommit           js.Value
+	jsOnAnchorIntro           js.Value
+	jsOnAnchorDeficit         js.Value
+	jsOnAnchorSolicit         js.Value
+	jsOnChannelDiscovered     js.Value
+	jsOnChannelMembersChanged js.Value
+	jsOnAppManifest           js.Value
+	jsOnAppBundleReady        js.Value
+	jsOnBinaryMessage         js.Value
+	jsOnGroupProperties       js.Value
+	jsOnUserProfile           js.Value
+	jsOnAvatarReady           js.Value
+	jsOnPairingRequest        js.Value
+	jsOnPairingComplete       js.Value
+	jsOnDeviceRevoked         js.Value
+	jsOnAccountSyncUpdate     js.Value
 
 	quitCh        = make(chan struct{})
 	quitOnce      sync.Once
@@ -354,7 +355,6 @@ func buildNodeHooks() cot.Hooks {
 			if bundle == nil {
 				return
 			}
-			defer bundle.Zeroize()
 			if jsOnSFrameKeysUpdated.Type() == js.TypeFunction {
 				jsOnSFrameKeysUpdated.Invoke(scopeID, isDM, js.ValueOf(sframeBundleToJS(bundle)))
 			}
@@ -422,6 +422,11 @@ func buildNodeHooks() cot.Hooks {
 		OnChannelDiscovered: func(channelID string, peer string) {
 			if jsOnChannelDiscovered.Type() == js.TypeFunction {
 				jsOnChannelDiscovered.Invoke(channelID, peer)
+			}
+		},
+		OnChannelMembersChanged: func(roomID string) {
+			if jsOnChannelMembersChanged.Type() == js.TypeFunction {
+				jsOnChannelMembersChanged.Invoke(roomID)
 			}
 		},
 		OnAppManifest: func(m *cot.AppManifest, from string) {

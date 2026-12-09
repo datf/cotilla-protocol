@@ -13,10 +13,68 @@ type ChannelMemberInfo struct {
 	TransportPub string `json:"transport_pub,omitempty"`
 	Fingerprint  string `json:"fingerprint,omitempty"`
 	IsClaimed    bool   `json:"is_claimed"`
+	IsDirect     bool   `json:"is_direct"`
+}
+
+func (n *Node) notifyChannelMembersChanged(roomID string) {
+	if roomID != "" && n.Hooks.OnChannelMembersChanged != nil {
+		n.Hooks.OnChannelMembersChanged(roomID)
+	}
+}
+
+// ResolvePeerTransport resolves any peer identifier (transportPub, sessionPub, or masterPub)
+// within roomID (or across all joined channels if roomID == "") to a reachable overlay transportPub.
+func (n *Node) ResolvePeerTransport(roomID, addr string) string {
+	if addr == "" {
+		return ""
+	}
+	n.mu.RLock()
+	defer n.mu.RUnlock()
+
+	checkChannel := func(ch *ChannelState) string {
+		if ch == nil {
+			return ""
+		}
+		if tp := ch.transportBySession[addr]; tp != "" {
+			return tp
+		}
+		if ch.sessionByTransport[addr] != "" {
+			return addr
+		}
+		for sessPub, masterPub := range ch.sessionToMaster {
+			if masterPub == addr {
+				if tp := ch.transportBySession[sessPub]; tp != "" {
+					return tp
+				}
+			}
+		}
+		return ""
+	}
+
+	if roomID != "" {
+		if tp := checkChannel(n.channelLocked(roomID)); tp != "" {
+			return tp
+		}
+	}
+	for _, ch := range n.channels {
+		if tp := checkChannel(ch); tp != "" {
+			return tp
+		}
+	}
+	if n.overlay != nil && n.overlay.EncKey(addr) != "" {
+		return addr
+	}
+	return ""
 }
 
 // ChannelMembers returns all non-blank MLS members of channelID with their verified Master/Device bindings.
 func (n *Node) ChannelMembers(channelID string) []ChannelMemberInfo {
+	directPeers := make(map[string]bool)
+	if n.Transport != nil {
+		for _, p := range n.Transport.Peers() {
+			directPeers[p] = true
+		}
+	}
 	n.mu.RLock()
 	defer n.mu.RUnlock()
 	ch := n.channelLocked(channelID)
@@ -38,14 +96,19 @@ func (n *Node) ChannelMembers(channelID string) []ChannelMemberInfo {
 		if masterPub != "" && ch.evictedMasters[masterPub] > 0 {
 			return
 		}
+		tp := ch.transportBySession[sessPub]
+		if tp == "" && ch.mlsGroup == nil {
+			tp = sessPub
+		}
 		seen[sessPub] = true
 		out = append(out, ChannelMemberInfo{
 			SessionPub:   sessPub,
 			MasterPub:    masterPub,
 			DevicePub:    devicePub,
-			TransportPub: ch.transportBySession[sessPub],
+			TransportPub: tp,
 			Fingerprint:  MasterFingerprint(masterPub),
 			IsClaimed:    masterPub != "",
+			IsDirect:     (tp != "" && directPeers[tp]) || directPeers[sessPub],
 		})
 	}
 	if ch.mlsGroup != nil && ch.mlsGroup.Tree != nil {
@@ -57,6 +120,17 @@ func (n *Node) ChannelMembers(channelID string) []ChannelMemberInfo {
 		}
 	}
 	for p := range n.channelPeers[ch.RoomID] {
+		// If p is an overlay transport key that maps to a known per-room session key,
+		// canonicalize to sessionPub so we never emit duplicate rows.
+		if sp := ch.sessionByTransport[p]; sp != "" {
+			add(sp, "", "")
+			continue
+		}
+		// In MLS rooms with an active tree, ignore raw overlay transport keys that have not
+		// yet bound a session key to avoid phantom transport-key rows.
+		if ch.mlsGroup != nil && ch.mlsGroup.FindLeafByAddress(p) < 0 && ch.transportBySession[p] == "" {
+			continue
+		}
 		add(p, "", "")
 	}
 	return out
@@ -229,6 +303,7 @@ func (n *Node) applyDeviceRevocationLocally(channelID string, rev *DeviceRevocat
 		if n.Hooks.OnEpochCommit != nil {
 			n.Hooks.OnEpochCommit(commit)
 		}
+		n.notifyChannelMembersChanged(channelID)
 	}
 }
 
@@ -435,5 +510,7 @@ func (n *Node) handleClaimUpgrade(ch *ChannelState, f *ClaimUpgradeFrame) {
 	if ch.groupProps != nil && ch.groupProps.CreatorMasterPub == "" && ch.groupProps.CreatorSessionPub == f.OldEphemeralPub {
 		ch.groupProps.CreatorMasterPub = masterPub
 	}
+	roomID := ch.RoomID
 	n.mu.Unlock()
+	n.notifyChannelMembersChanged(roomID)
 }

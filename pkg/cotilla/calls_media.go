@@ -9,6 +9,9 @@ import (
 	"time"
 )
 
+// CallRosterTTL is the maximum age of a call roster entry before it is pruned as stale.
+const CallRosterTTL = 90 * time.Second
+
 // CallOptions configures which media capabilities a participant enables when joining a call.
 type CallOptions struct {
 	ListenOnly bool `json:"listen_only"`
@@ -36,6 +39,7 @@ type dmScope struct {
 	PeerMasterPub   string
 	AdmittedMasters map[string]bool
 	RoomKey         RoomKey
+	PeerProfile     *UserProfile
 	ledger          *messageLedger
 }
 
@@ -98,6 +102,10 @@ func (n *Node) RegisterDMScopeWithMaster(roomID, peerAddr, peerMasterPub string,
 		}
 	}
 	n.mu.Unlock()
+	if n.Transport != nil {
+		rid := roomID
+		n.startBG(func() { n.broadcastOwnProfileToDMScope(rid) })
+	}
 	return nil
 }
 
@@ -182,10 +190,15 @@ func (n *Node) ActiveCallPeers(scopeID string) []CallPeerState {
 		peersMap = n.callRoster[scopeID]
 	}
 	out := make([]CallPeerState, 0, len(peersMap))
+	now := time.Now()
 	for _, p := range peersMap {
-		if p != nil {
-			out = append(out, *p)
+		if p == nil {
+			continue
 		}
+		if !p.LastSeen.IsZero() && now.Sub(p.LastSeen) > CallRosterTTL {
+			continue
+		}
+		out = append(out, *p)
 	}
 	return out
 }
@@ -223,11 +236,6 @@ func (n *Node) collectOpenRoomPeersLocked(scopeID string) []string {
 	}
 	for p := range n.callRoster[scopeID] {
 		add(p)
-	}
-	if len(out) == 0 {
-		for _, p := range n.overlay.ActivePeers() {
-			add(p)
-		}
 	}
 	return out
 }
@@ -292,7 +300,9 @@ func (n *Node) JoinCall(scopeID string, isDM bool, opts CallOptions) (*SFrameKey
 	}
 
 	if n.Hooks.OnSFrameKeysUpdated != nil {
-		n.Hooks.OnSFrameKeysUpdated(scopeID, isDM, bundle)
+		hookBundle := bundle.Clone()
+		defer hookBundle.Zeroize()
+		n.Hooks.OnSFrameKeysUpdated(scopeID, isDM, hookBundle)
 	}
 	n.dispatchCallControl(cf, ch, isDM, targets)
 	return bundle, nil
@@ -306,8 +316,13 @@ func (n *Node) prepopulateCallPeersLocked(scopeID string, isDM bool) map[string]
 			selfAddr = ch.sessionAddress(n.ID)
 		}
 	}
+	now := time.Now()
 	for addr, st := range n.callRoster[scopeID] {
 		if addr == selfAddr || addr == n.Address() || st == nil {
+			continue
+		}
+		if !st.LastSeen.IsZero() && now.Sub(st.LastSeen) > CallRosterTTL {
+			delete(n.callRoster[scopeID], addr)
 			continue
 		}
 		if !isDM {
@@ -315,7 +330,7 @@ func (n *Node) prepopulateCallPeersLocked(scopeID string, isDM bool) map[string]
 			if ch == nil || ch.evictedPeers[addr] > 0 || (ch.mlsGroup != nil && ch.mlsGroup.FindLeafByAddress(addr) < 0) {
 				continue
 			}
-		} else if dm := n.dmScopes[scopeID]; dm == nil || dm.PeerAddr != addr {
+		} else if dm := n.dmScopes[scopeID]; dm == nil || !n.isAuthorizedDMPeerLocked(dm, addr) {
 			continue
 		}
 		cp := *st
@@ -471,13 +486,6 @@ func (n *Node) collectCallTargetsLocked(ch *ChannelState, scopeID string) []stri
 	} else {
 		for p := range n.channelPeers[scopeID] {
 			addSession(p)
-		}
-		if len(targetSet) == 0 && ch.creatorPub == "" && ch.channelInvite == nil {
-			for _, p := range n.overlay.ActivePeers() {
-				if ch.evictedPeers[p] == 0 {
-					targetSet[p] = struct{}{}
-				}
-			}
 		}
 	}
 	out := make([]string, 0, len(targetSet))

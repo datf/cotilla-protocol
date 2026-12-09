@@ -243,6 +243,7 @@ func (n *Node) SetUserProfile(displayName, status string) (*UserProfile, error) 
 	for _, ch := range channels {
 		n.broadcastOwnProfileToChannel(ch)
 	}
+	n.broadcastOwnProfileToAllDMs()
 	if syncCtrl != nil {
 		_ = syncCtrl.BroadcastProfileUpdate(prof.Clone(), nil)
 	}
@@ -289,6 +290,7 @@ func (n *Node) SetUserAvatar(mime string, data []byte) (*UserProfile, error) {
 	for _, ch := range channels {
 		n.broadcastOwnProfileToChannel(ch)
 	}
+	n.broadcastOwnProfileToAllDMs()
 	if syncCtrl != nil {
 		_ = syncCtrl.BroadcastProfileUpdate(prof.Clone(), data)
 	}
@@ -323,6 +325,24 @@ func (n *Node) buildOwnProfileLocked(ch *ChannelState) (*UserProfile, error) {
 		return nil, err
 	}
 	return p, nil
+}
+
+func (n *Node) seedOwnProfileLocked(ch *ChannelState) {
+	if ch == nil || ch.IsAppDist || ch.groupType == GroupTypeBinary {
+		return
+	}
+	if n.localDisplayName == "" && n.localStatus == "" && n.localAvatarHash == "" {
+		return
+	}
+	prof, err := n.buildOwnProfileLocked(ch)
+	if err != nil {
+		return
+	}
+	key := prof.SessionPub
+	if prof.MasterPub != "" {
+		key = prof.MasterPub
+	}
+	ch.profiles[key] = prof.Clone()
 }
 
 func (n *Node) collectTextChannelsLocked() []*ChannelState {
@@ -373,14 +393,27 @@ func (n *Node) RequestAvatar(roomID, avatarHash string) error {
 	}
 	n.mu.RLock()
 	ch := n.channelLocked(roomID)
-	n.mu.RUnlock()
-	if ch == nil {
-		return fmt.Errorf("cotilla: not joined to channel %s", roomID)
+	dm := n.dmScopes[roomID]
+	var dmTargets []string
+	var dmKey RoomKey
+	if ch == nil && dm != nil {
+		dmTargets = n.dmTargetTransportsLocked(dm, dm.PeerAddr)
+		dmKey = dm.RoomKey
 	}
-	return n.sendGroupPacket(ch, BroadcastAddr, PortAvatarReq, &AvatarRequest{
-		RoomID:     ch.RoomID,
-		AvatarHash: avatarHash,
-	})
+	n.mu.RUnlock()
+	if ch != nil {
+		return n.sendGroupPacket(ch, BroadcastAddr, PortAvatarReq, &AvatarRequest{
+			RoomID:     ch.RoomID,
+			AvatarHash: avatarHash,
+		})
+	}
+	if dm != nil {
+		return n.sendDMControlPayload(roomID, dmKey, dmTargets, "avatar_req", &AvatarRequest{
+			RoomID:     roomID,
+			AvatarHash: avatarHash,
+		})
+	}
+	return fmt.Errorf("cotilla: not joined to channel %s", roomID)
 }
 
 // GetAvatar returns cached verified avatar bytes from the bounded LRU cache.
@@ -397,6 +430,9 @@ func (n *Node) ChannelProfiles(roomID string) []*UserProfile {
 	defer n.mu.RUnlock()
 	ch := n.channelLocked(roomID)
 	if ch == nil {
+		if dm := n.dmScopes[roomID]; dm != nil && dm.PeerProfile != nil {
+			return []*UserProfile{dm.PeerProfile.Clone()}
+		}
 		return nil
 	}
 	out := make([]*UserProfile, 0, len(ch.profiles))

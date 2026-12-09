@@ -248,7 +248,13 @@ func (n *Node) LoadAccount(acct *StoredAccount) error {
 	ctrl := newAccountSyncController(n, acct)
 	n.accountSync = ctrl
 	ctrl.applyProfileToNodeLocked(acct.Profile, acct.AvatarBytes)
+	channels := n.collectTextChannelsLocked()
 	n.mu.Unlock()
+
+	for _, ch := range channels {
+		n.broadcastOwnProfileToChannel(ch)
+	}
+	n.broadcastOwnProfileToAllDMs()
 
 	if acct.SyncRoomID != "" && acct.SyncBootstrap != "" {
 		syncKey, err := ParseRoomKey(acct.SyncBootstrap)

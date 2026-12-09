@@ -11,8 +11,9 @@ import (
 )
 
 const (
-	MediaKindAudio = "audio"
-	MediaKindVideo = "video"
+	MediaKindAudio  = "audio"
+	MediaKindVideo  = "video"
+	MediaKindScreen = "screen"
 )
 
 // CallMediaStats tracks encrypted/decrypted frame counts on a CallMediaTransport.
@@ -35,15 +36,16 @@ type CallMediaTransport struct {
 	self   string
 	config webrtc.Configuration
 
-	mu                sync.Mutex
-	signalSender      func(scopeID, target, kind, payload string) error
-	onMediaFrame      func(scopeID, fromPeer, mediaKind string, kid uint64, plaintext []byte)
-	onPeerState       func(scopeID, peerAddr string, state webrtc.PeerConnectionState)
-	onError           func(scopeID, peerAddr, op string, err error)
-	onKeyFrameRequest func(scopeID string)
-	selfResolver      func(scopeID string) string
-	scopeSelf         map[string]string
-	pendingOffers     map[callPeerKey]bool
+	mu                    sync.Mutex
+	signalSender          func(scopeID, target, kind, payload string) error
+	onMediaFrame          func(scopeID, fromPeer, mediaKind string, kid uint64, plaintext []byte)
+	onPeerState           func(scopeID, peerAddr string, state webrtc.PeerConnectionState)
+	onError               func(scopeID, peerAddr, op string, err error)
+	onKeyFrameRequest     func(scopeID string)
+	onKeyFrameRequestKind func(scopeID, mediaKind string)
+	selfResolver          func(scopeID string) string
+	scopeSelf             map[string]string
+	pendingOffers         map[callPeerKey]bool
 
 	encAudio atomic.Uint64
 	encVideo atomic.Uint64
@@ -101,6 +103,13 @@ func (t *CallMediaTransport) OnError(cb func(scopeID, peerAddr, op string, err e
 	t.mu.Unlock()
 }
 
+// SetSelfResolver registers a resolver returning the local session address for a call scopeID.
+func (t *CallMediaTransport) SetSelfResolver(fn func(scopeID string) string) {
+	t.mu.Lock()
+	t.selfResolver = fn
+	t.mu.Unlock()
+}
+
 // OnKeyFrameRequest registers a callback invoked when a remote peer sends RTCP PLI/FIR
 // or when a secondary call PeerConnection reaches Connected state.
 func (t *CallMediaTransport) OnKeyFrameRequest(cb func(scopeID string)) {
@@ -109,10 +118,21 @@ func (t *CallMediaTransport) OnKeyFrameRequest(cb func(scopeID string)) {
 	t.mu.Unlock()
 }
 
-func (t *CallMediaTransport) requestKeyFrame(scopeID string) {
+// OnKeyFrameRequestKind registers a media-kind-specific PLI/FIR callback ("video" or "screen").
+func (t *CallMediaTransport) OnKeyFrameRequestKind(cb func(scopeID, mediaKind string)) {
+	t.mu.Lock()
+	t.onKeyFrameRequestKind = cb
+	t.mu.Unlock()
+}
+
+func (t *CallMediaTransport) requestKeyFrame(scopeID, mediaKind string) {
 	t.mu.Lock()
 	cb := t.onKeyFrameRequest
+	cbKind := t.onKeyFrameRequestKind
 	t.mu.Unlock()
+	if cbKind != nil {
+		cbKind(scopeID, mediaKind)
+	}
 	if cb != nil {
 		cb(scopeID)
 	}

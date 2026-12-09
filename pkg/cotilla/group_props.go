@@ -188,6 +188,7 @@ func (n *Node) CreateChannelWithProps(roomID string, roomKey RoomKey, kind Chann
 	if n.masterID != nil {
 		ch.admittedMasters[n.masterID.Address()] = 1
 	}
+	n.seedOwnProfileLocked(ch)
 	n.mu.Unlock()
 
 	if kind == ChannelPrivate {

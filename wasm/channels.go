@@ -320,6 +320,10 @@ func jsRegisterDMSession(this js.Value, args []js.Value) any {
 	if len(args) >= 3 && !args[2].IsUndefined() && !args[2].IsNull() {
 		peerAddr = args[2].String()
 	}
+	peerMasterPub := ""
+	if len(args) >= 4 && !args[3].IsUndefined() && !args[3].IsNull() {
+		peerMasterPub = args[3].String()
+	}
 	dmMu.Lock()
 	dmSessions[roomID] = key
 	if peerAddr == "" {
@@ -329,9 +333,20 @@ func jsRegisterDMSession(this js.Value, args []js.Value) any {
 	}
 	dmMu.Unlock()
 	if node != nil && peerAddr != "" {
-		_ = node.RegisterDMScope(roomID, peerAddr, key)
+		if peerMasterPub != "" {
+			_ = node.RegisterDMScopeWithMaster(roomID, peerAddr, peerMasterPub, key)
+		} else {
+			_ = node.RegisterDMScope(roomID, peerAddr, key)
+		}
 	}
 	return result(map[string]string{"status": "ok"})
+}
+
+func jsResolvePeerTransport(this js.Value, args []js.Value) any {
+	if node == nil || len(args) < 2 {
+		return ""
+	}
+	return node.ResolvePeerTransport(args[0].String(), args[1].String())
 }
 
 func jsSendDMMessage(this js.Value, args []js.Value) any {

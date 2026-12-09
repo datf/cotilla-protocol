@@ -6,8 +6,8 @@
 
 "use strict";
 
-const REPLAY_WINDOW = 128n;
-const MASK_128 = (1n << 128n) - 1n;
+const REPLAY_WINDOW = 512n;
+const REPLAY_MASK = (1n << REPLAY_WINDOW) - 1n;
 
 // scopeID -> ScopeKeyState
 const scopes = new Map();
@@ -182,7 +182,7 @@ function recordReplay(rx, ctr) {
     if (shift >= REPLAY_WINDOW) {
       rx.bitmap = 1n;
     } else {
-      rx.bitmap = ((rx.bitmap << shift) | 1n) & MASK_128;
+      rx.bitmap = ((rx.bitmap << shift) | 1n) & REPLAY_MASK;
     }
     rx.maxCTR = ctr;
     return;
@@ -374,7 +374,7 @@ async function encryptTransformFrame(scopeID, mediaKind, encodedFrame, controlle
 
   try {
     const plaintext = new Uint8Array(encodedFrame.data);
-    const prefixLen = mediaKind === "video" ? vp8UnencryptedHeaderLen(plaintext) : 0;
+    const prefixLen = mediaKind !== "audio" ? vp8UnencryptedHeaderLen(plaintext) : 0;
     const hdr = encodeSFrameHeader(kid, ctr);
     const nonce = computeNonce(salt, ctr);
 
@@ -410,7 +410,7 @@ async function decryptTransformFrame(scopeID, peerAddr, mediaKind, encodedFrame,
     return;
   }
   const frameBytes = new Uint8Array(encodedFrame.data);
-  const prefixLen = mediaKind === "video" ? vp8UnencryptedHeaderLen(frameBytes) : 0;
+  const prefixLen = mediaKind !== "audio" ? vp8UnencryptedHeaderLen(frameBytes) : 0;
   if (prefixLen >= frameBytes.byteLength) {
     stats.rejected++;
     stats.rejectReasons.badHeader++;

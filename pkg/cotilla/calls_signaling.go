@@ -115,7 +115,7 @@ func (n *Node) buildCallSignalFrame(scopeID, target, kind, payload, callID, encP
 }
 
 func (n *Node) handleCallControl(from string, cf *CallControlFrame) {
-	if cf == nil || cf.AuthorPub == "" || cf.ScopeID == "" || !withinWindow(cf.Timestamp, n.Cfg.ReplayWindow) {
+	if cf == nil || cf.AuthorPub == "" || cf.ScopeID == "" || cf.AuthorPub == n.Address() || !withinWindow(cf.Timestamp, n.Cfg.ReplayWindow) {
 		return
 	}
 	if !Verify(cf.AuthorPub, CanonicalCallControl(cf.ScopeID, cf.AuthorPub, cf.Nonce, cf.Ciphertext, cf.EpochID, cf.Timestamp, cf.IsDM), cf.Signature) {
@@ -146,7 +146,7 @@ func (n *Node) resolveCallControlDecryptKey(cf *CallControlFrame) (RoomKey, int,
 		return dm.RoomKey, -1, true
 	}
 	ch := n.channelLocked(cf.ScopeID)
-	if ch == nil || ch.evictedPeers[cf.AuthorPub] > 0 || !n.isAdmittedMemberLocked(ch, cf.AuthorPub) {
+	if ch == nil || cf.AuthorPub == ch.sessionAddress(n.ID) || ch.evictedPeers[cf.AuthorPub] > 0 || !n.isAdmittedMemberLocked(ch, cf.AuthorPub) {
 		return RoomKey{}, -1, false
 	}
 	leafIdx := -1
@@ -209,8 +209,11 @@ func (n *Node) applyCallPresence(from string, cf *CallControlFrame, payload *Cal
 	sessJoined := sess != nil && sess.Joined
 	n.mu.Unlock()
 
-	if refreshedBundle != nil && n.Hooks.OnSFrameKeysUpdated != nil {
-		n.Hooks.OnSFrameKeysUpdated(cf.ScopeID, cf.IsDM, refreshedBundle)
+	if refreshedBundle != nil {
+		defer refreshedBundle.Zeroize()
+		if n.Hooks.OnSFrameKeysUpdated != nil {
+			n.Hooks.OnSFrameKeysUpdated(cf.ScopeID, cf.IsDM, refreshedBundle)
+		}
 	}
 	if needPeerClose && n.Hooks.OnCallPeerClosed != nil {
 		n.Hooks.OnCallPeerClosed(cf.ScopeID, cf.AuthorPub)
@@ -363,6 +366,24 @@ func (n *Node) syncCallPresenceToPeer(target string) {
 		if sess == nil || !sess.Joined {
 			continue
 		}
+		if sess.IsDM {
+			dm := n.dmScopes[scopeID]
+			if dm == nil || !n.isAuthorizedDMPeerLocked(dm, target) {
+				continue
+			}
+		} else {
+			ch := n.channelLocked(scopeID)
+			if ch == nil {
+				continue
+			}
+			inRoom := n.channelPeers[scopeID][target] || ch.sessionByTransport[target] != ""
+			if !inRoom && ch.mlsGroup != nil {
+				inRoom = ch.mlsGroup.FindLeafByAddress(target) >= 0
+			}
+			if !inRoom {
+				continue
+			}
+		}
 		payload := n.buildCallPresencePayload("update", sess)
 		if cf, ch, _, err := n.sealCallControlLocked(scopeID, sess.IsDM, &payload); err == nil {
 			list = append(list, item{cf: cf, ch: ch, dm: sess.IsDM})
@@ -418,7 +439,10 @@ func (n *Node) notifyCallEpochTransition(scopeID, evictedPeer string) {
 			n.Hooks.OnCallPeerClosed(scopeID, p)
 		}
 	}
-	if bundle != nil && n.Hooks.OnSFrameKeysUpdated != nil {
-		n.Hooks.OnSFrameKeysUpdated(scopeID, isDM, bundle)
+	if bundle != nil {
+		defer bundle.Zeroize()
+		if n.Hooks.OnSFrameKeysUpdated != nil {
+			n.Hooks.OnSFrameKeysUpdated(scopeID, isDM, bundle)
+		}
 	}
 }

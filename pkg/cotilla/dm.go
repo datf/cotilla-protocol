@@ -1,10 +1,12 @@
 package cotilla
 
 import (
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"time"
 )
 
@@ -45,6 +47,11 @@ func (n *Node) SendDirectInviteWithKey(targetSignPub, targetEncPubHex, inviteTyp
 				DeviceCert:  n.deviceID.Cert,
 				SessionCert: sc,
 			}).Redacted()
+		}
+	}
+	if n.localDisplayName != "" || n.localStatus != "" || n.localAvatarHash != "" {
+		if prof, err := n.buildOwnProfileLocked(nil); err == nil {
+			payload.SenderProfile = prof
 		}
 	}
 	n.mu.RUnlock()
@@ -145,8 +152,16 @@ func (n *Node) handleDirectInvite(from string, invite *DirectInvite) {
 		}
 		payload.SenderMasterPub = masterPub
 	}
+	if payload.SenderProfile != nil {
+		if err := VerifyUserProfile(payload.SenderProfile); err != nil {
+			payload.SenderProfile = nil
+		}
+	}
 	if n.Hooks.OnDirectInvite != nil {
 		n.Hooks.OnDirectInvite(invite, payload)
+	}
+	if payload.SenderProfile != nil && n.Hooks.OnUserProfile != nil {
+		n.Hooks.OnUserProfile(payload.RoomID, payload.SenderProfile.Clone())
 	}
 }
 
@@ -195,6 +210,186 @@ func (n *Node) handleInviteResponse(from string, res *InviteResponse) {
 	}
 }
 
+type dmControlEnvelope struct {
+	RoomID     string `json:"room_id"`
+	AuthorPub  string `json:"author_pub"`
+	Timestamp  int64  `json:"ts"`
+	Nonce      string `json:"nonce"`
+	Ciphertext string `json:"ct"`
+}
+
+func dmControlAAD(kind, roomID, authorPub string, ts int64) []byte {
+	return []byte(fmt.Sprintf("cotilla-dm-%s-v1:%s:%s:%d", kind, roomID, authorPub, ts))
+}
+
+func (n *Node) sendDMControlPayload(roomID string, key RoomKey, targets []string, kind string, inner any) error {
+	if n.Transport == nil || len(targets) == 0 || roomID == "" {
+		return nil
+	}
+	raw, err := json.Marshal(inner)
+	if err != nil {
+		return err
+	}
+	ts := time.Now().UnixMilli()
+	authorPub := n.Address()
+	nonce, ct, err := EncryptRoomPayload(key, raw, dmControlAAD(kind, roomID, authorPub, ts))
+	if err != nil {
+		return err
+	}
+	envBytes, err := json.Marshal(&dmControlEnvelope{
+		RoomID:     roomID,
+		AuthorPub:  authorPub,
+		Timestamp:  ts,
+		Nonce:      hex.EncodeToString(nonce),
+		Ciphertext: hex.EncodeToString(ct),
+	})
+	if err != nil {
+		return err
+	}
+	var lastErr error
+	for _, target := range targets {
+		if target == "" || target == n.Address() {
+			continue
+		}
+		if err := n.sendUnicastPacket(target, n.overlay.EncKey(target), PortDM, &DMFrame{
+			Kind:    kind,
+			Payload: envBytes,
+		}); err != nil {
+			lastErr = err
+		}
+	}
+	return lastErr
+}
+
+func (n *Node) broadcastOwnProfileToDMScope(roomID string) {
+	if n.Transport == nil || roomID == "" {
+		return
+	}
+	n.mu.RLock()
+	if n.localDisplayName == "" && n.localStatus == "" && n.localAvatarHash == "" {
+		n.mu.RUnlock()
+		return
+	}
+	dm := n.dmScopes[roomID]
+	if dm == nil {
+		n.mu.RUnlock()
+		return
+	}
+	prof, err := n.buildOwnProfileLocked(nil)
+	if err != nil {
+		n.mu.RUnlock()
+		return
+	}
+	key := dm.RoomKey
+	targets := n.dmTargetTransportsLocked(dm, dm.PeerAddr)
+	n.mu.RUnlock()
+	_ = n.sendDMControlPayload(roomID, key, targets, "profile", prof)
+}
+
+func (n *Node) broadcastOwnProfileToAllDMs() {
+	if n.Transport == nil {
+		return
+	}
+	n.mu.RLock()
+	if n.localDisplayName == "" && n.localStatus == "" && n.localAvatarHash == "" || len(n.dmScopes) == 0 {
+		n.mu.RUnlock()
+		return
+	}
+	roomIDs := make([]string, 0, len(n.dmScopes))
+	for rid := range n.dmScopes {
+		roomIDs = append(roomIDs, rid)
+	}
+	n.mu.RUnlock()
+	for _, rid := range roomIDs {
+		n.broadcastOwnProfileToDMScope(rid)
+	}
+}
+
+func (n *Node) handleDMControl(from, kind string, payload []byte) {
+	var env dmControlEnvelope
+	if err := json.Unmarshal(payload, &env); err != nil || env.RoomID == "" || env.AuthorPub == "" {
+		return
+	}
+	if !withinWindow(env.Timestamp, n.Cfg.ReplayWindow) {
+		return
+	}
+	nonce, err := hex.DecodeString(env.Nonce)
+	if err != nil {
+		return
+	}
+	ct, err := hex.DecodeString(env.Ciphertext)
+	if err != nil {
+		return
+	}
+	n.mu.RLock()
+	dm := n.dmScopes[env.RoomID]
+	authorized := dm != nil && (n.isAuthorizedDMPeerLocked(dm, from) || n.isAuthorizedDMPeerLocked(dm, env.AuthorPub))
+	var key RoomKey
+	if authorized {
+		key = dm.RoomKey
+	}
+	n.mu.RUnlock()
+	if !authorized {
+		return
+	}
+	pt, err := DecryptRoomPayload(key, nonce, ct, dmControlAAD(kind, env.RoomID, env.AuthorPub, env.Timestamp))
+	if err != nil {
+		return
+	}
+	switch kind {
+	case "profile":
+		var prof UserProfile
+		if err := json.Unmarshal(pt, &prof); err != nil || VerifyUserProfile(&prof) != nil {
+			return
+		}
+		n.mu.Lock()
+		if cur := n.dmScopes[env.RoomID]; cur != nil {
+			if cur.PeerProfile == nil || prof.UpdatedAt > cur.PeerProfile.UpdatedAt ||
+				(prof.UpdatedAt == cur.PeerProfile.UpdatedAt && prof.Signature > cur.PeerProfile.Signature) {
+				cur.PeerProfile = prof.Clone()
+			}
+		}
+		n.mu.Unlock()
+		if n.Hooks.OnUserProfile != nil {
+			n.Hooks.OnUserProfile(env.RoomID, prof.Clone())
+		}
+	case "avatar_req":
+		var req AvatarRequest
+		if err := json.Unmarshal(pt, &req); err != nil || req.AvatarHash == "" || n.avatars == nil {
+			return
+		}
+		mime, data, ok := n.avatars.Get(req.AvatarHash)
+		if !ok {
+			return
+		}
+		_ = n.sendDMControlPayload(env.RoomID, key, []string{from}, "avatar_res", &AvatarResponse{
+			RoomID:     env.RoomID,
+			AvatarHash: req.AvatarHash,
+			MIME:       mime,
+			Data:       data,
+		})
+	case "avatar_res":
+		var res AvatarResponse
+		if err := json.Unmarshal(pt, &res); err != nil || res.AvatarHash == "" || len(res.Data) == 0 || len(res.Data) > MaxAvatarBytes {
+			return
+		}
+		if !isAllowedAvatarMIME(res.MIME) {
+			return
+		}
+		sum := sha256.Sum256(res.Data)
+		if hex.EncodeToString(sum[:]) != res.AvatarHash {
+			return
+		}
+		if n.avatars != nil {
+			n.avatars.Put(res.AvatarHash, res.MIME, res.Data)
+		}
+		if n.Hooks.OnAvatarReady != nil {
+			dataCopy := append([]byte(nil), res.Data...)
+			n.Hooks.OnAvatarReady(res.AvatarHash, res.MIME, dataCopy)
+		}
+	}
+}
+
 func (n *Node) handleDM(from string, dm *DMFrame) {
 	if dm == nil || len(dm.Payload) == 0 {
 		return
@@ -202,6 +397,10 @@ func (n *Node) handleDM(from string, dm *DMFrame) {
 	kind := dm.Kind
 	if kind == "" {
 		kind = "dm"
+	}
+	if kind == "profile" || kind == "avatar_req" || kind == "avatar_res" {
+		n.handleDMControl(from, kind, dm.Payload)
+		return
 	}
 	if n.Hooks.OnRelayPayload != nil {
 		n.Hooks.OnRelayPayload(from, kind, dm.Payload)

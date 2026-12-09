@@ -120,7 +120,8 @@ func TestMasterMembership_AutoRejoinMultiDeviceStaleLeafAndAtomicEviction(t *tes
 	alicePhone2.BroadcastPeerInfo()
 
 	waitCond(t, 4*time.Second, "restarted Alice Phone auto-rejoined", func() bool {
-		return alicePhone2.CurrentEpoch() >= 5 && bob.CurrentEpoch() >= 5
+		ep := bob.CurrentEpoch()
+		return ep >= 5 && alicePhone2.CurrentEpoch() == ep && charlie.CurrentEpoch() == ep && aliceDesk.CurrentEpoch() == ep
 	})
 	bob.mu.RLock()
 	aliceLeavesAfterRestart := bob.channelLocked(roomID).mlsGroup.FindLeavesByMaster(acctAliceDesktop.MasterPub)

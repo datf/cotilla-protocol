@@ -20,7 +20,7 @@ const (
 	SFrameCipherAES128GCM uint16 = 0x0001
 	sframeKeySize                = 16
 	sframeSaltSize               = 12
-	sframeReplayWindow           = 128
+	sframeReplayWindow           = 512
 	sframeMaxLeafIndex           = 0xffff
 	sframeMaxEpoch               = (uint64(1) << 47) - 1
 	sframeOpenKIDBit      uint64 = uint64(1) << 63
@@ -181,6 +181,19 @@ type SFrameKeyBundle struct {
 	LeafIndex int
 	Sender    SFrameKeyEntry
 	Receivers []SFrameKeyEntry
+}
+
+// Clone returns a deep copy of b so callers and hooks can independently Zeroize their own copies.
+func (b *SFrameKeyBundle) Clone() *SFrameKeyBundle {
+	if b == nil {
+		return nil
+	}
+	cp := *b
+	if len(b.Receivers) > 0 {
+		cp.Receivers = make([]SFrameKeyEntry, len(b.Receivers))
+		copy(cp.Receivers, b.Receivers)
+	}
+	return &cp
 }
 
 // Zeroize overwrites all sensitive key material within the bundle.
@@ -401,13 +414,14 @@ func SFrameEncryptFrame(entry SFrameKeyEntry, ctr uint64, plaintext []byte) ([]b
 	return aead.Seal(out, nonce[:], plaintext, hdr), nil
 }
 
+const sframeReplayWords = sframeReplayWindow / 64
+
 type sframeRXEntry struct {
 	entry     SFrameKeyEntry
 	aead      cipher.AEAD
 	hasSeen   bool
 	maxCTR    uint64
-	bitmapHi  uint64 // covers [maxCTR-127 .. maxCTR-64]
-	bitmapLo  uint64 // covers [maxCTR-63 .. maxCTR]
+	bitmap    [sframeReplayWords]uint64 // bitmap[0] bit 0 = maxCTR, bit k = maxCTR-k
 	expiresAt time.Time
 }
 
@@ -422,40 +436,42 @@ func (r *sframeRXEntry) checkAndAccept(ctr uint64) bool {
 	if delta >= sframeReplayWindow {
 		return false
 	}
-	if delta < 64 {
-		return (r.bitmapLo & (uint64(1) << delta)) == 0
-	}
-	return (r.bitmapHi & (uint64(1) << (delta - 64))) == 0
+	word := delta / 64
+	bit := delta % 64
+	return (r.bitmap[word] & (uint64(1) << bit)) == 0
 }
 
 func (r *sframeRXEntry) recordAccepted(ctr uint64) {
 	if !r.hasSeen {
 		r.hasSeen = true
 		r.maxCTR = ctr
-		r.bitmapLo = 1
-		r.bitmapHi = 0
+		r.bitmap = [sframeReplayWords]uint64{1}
 		return
 	}
 	if ctr > r.maxCTR {
 		shift := ctr - r.maxCTR
 		if shift >= sframeReplayWindow {
-			r.bitmapHi = 0
-			r.bitmapLo = 1
-		} else if shift >= 64 {
-			r.bitmapHi = r.bitmapLo << (shift - 64)
-			r.bitmapLo = 1
+			r.bitmap = [sframeReplayWords]uint64{1}
 		} else {
-			r.bitmapHi = (r.bitmapHi << shift) | (r.bitmapLo >> (64 - shift))
-			r.bitmapLo = (r.bitmapLo << shift) | 1
+			wordShift := int(shift / 64)
+			bitShift := shift % 64
+			var next [sframeReplayWords]uint64
+			for i := sframeReplayWords - 1; i >= wordShift; i-- {
+				val := r.bitmap[i-wordShift] << bitShift
+				if bitShift > 0 && i-wordShift-1 >= 0 {
+					val |= r.bitmap[i-wordShift-1] >> (64 - bitShift)
+				}
+				next[i] = val
+			}
+			next[0] |= 1
+			r.bitmap = next
 		}
 		r.maxCTR = ctr
 		return
 	}
 	delta := r.maxCTR - ctr
-	if delta < 64 {
-		r.bitmapLo |= uint64(1) << delta
-	} else if delta < sframeReplayWindow {
-		r.bitmapHi |= uint64(1) << (delta - 64)
+	if delta < sframeReplayWindow {
+		r.bitmap[delta/64] |= uint64(1) << (delta % 64)
 	}
 }
 

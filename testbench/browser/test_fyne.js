@@ -222,7 +222,12 @@ async function waitSvelteMessage(page, text, timeoutMs = 15000) {
 
 async function openSveltePeerMenu(page, shortAddr) {
   const ok = await page.evaluate((short) => {
-    const row = Array.from(document.querySelectorAll("aside li")).find((li) => (li.textContent || "").includes(short));
+    const row = Array.from(document.querySelectorAll("aside li")).find(
+      (li) =>
+        (li.textContent || "").includes(short) ||
+        (li.dataset.transportPub || "").startsWith(short) ||
+        (li.dataset.peerId || "").startsWith(short)
+    );
     if (!row) return false;
     const btn = row.querySelector('button[title="Member actions"]');
     if (!btn) return false;

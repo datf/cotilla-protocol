@@ -298,6 +298,14 @@ func (n *Node) handlePeerInfo(from string, pi *PeerInfoFrame) {
 	if n.Hooks.OnChannelDiscovered != nil && transportPub != "" {
 		n.Hooks.OnChannelDiscovered(ch.RoomID, transportPub)
 	}
+	n.notifyChannelMembersChanged(ch.RoomID)
+	n.mu.RLock()
+	hasActiveCall := n.activeCalls[ch.RoomID] != nil && n.activeCalls[ch.RoomID].Joined
+	n.mu.RUnlock()
+	if hasActiveCall && transportPub != "" {
+		target := transportPub
+		n.startBG(func() { n.syncCallPresenceToPeer(target) })
+	}
 	n.recordPeerKeyPackage(ch, pi)
 	if transportPub != n.Address() && !n.shouldSkipDial(transportPub) {
 		desc := PeerDescriptor{SignPub: transportPub, EncPub: transportEnc, ChannelHashes: []uint32{ch.ChannelHash}}

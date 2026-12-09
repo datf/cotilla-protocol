@@ -371,6 +371,18 @@ func (n *Node) handleGroupDiscover(from string, pkt *Packet, ch *ChannelState, g
 	if n.Hooks.OnChannelDiscovered != nil {
 		n.Hooks.OnChannelDiscovered(ch.RoomID, pkt.From)
 	}
+	n.notifyChannelMembersChanged(ch.RoomID)
+	n.mu.RLock()
+	hasActiveCall := n.activeCalls[ch.RoomID] != nil && n.activeCalls[ch.RoomID].Joined
+	isOpenRoom := ch.mlsGroup == nil && ch.currentEpoch == 0 && !ch.IsAppDist && ch.groupType != GroupTypeBinary
+	n.mu.RUnlock()
+	if hasActiveCall {
+		target := pkt.From
+		n.startBG(func() { n.syncCallPresenceToPeer(target) })
+	}
+	if isOpenRoom {
+		n.startBG(func() { n.broadcastOwnProfileToChannel(ch) })
+	}
 	if !gd.IsReply {
 		_ = n.sendBootstrapGroupPacket(ch, pkt.From, PortGroupDiscover, &GroupDiscoverPayload{
 			RoomID:  ch.RoomID,

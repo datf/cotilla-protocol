@@ -150,6 +150,7 @@ func (n *Node) EvictPeerInChannel(channelID, targetAddr, reason string) (*EpochC
 	if n.Hooks.OnEpochCommit != nil {
 		n.Hooks.OnEpochCommit(commit)
 	}
+	n.notifyChannelMembersChanged(ch.RoomID)
 	for _, tp := range closeTransports {
 		tp := tp
 		n.overlay.RemovePassive(tp)
@@ -242,6 +243,7 @@ func (n *Node) publishCommit(ch *ChannelState, commit *EpochCommit, evictedPeer 
 	if n.Hooks.OnEpochCommit != nil {
 		n.Hooks.OnEpochCommit(commit)
 	}
+	n.notifyChannelMembersChanged(ch.RoomID)
 }
 
 func (n *Node) isAdmissionCoordinatorInChannel(channelID string) bool {
@@ -551,6 +553,7 @@ func (n *Node) handleWelcomeCommit(from string, ch *ChannelState, commit *EpochC
 			n.Hooks.OnEpochCommit(dc)
 		}
 	}
+	n.notifyChannelMembersChanged(ch.RoomID)
 	n.broadcastOwnProfileToChannel(ch)
 	if from != "" {
 		n.mu.RLock()
@@ -682,6 +685,7 @@ func (n *Node) handleMemberCommit(ch *ChannelState, commit *EpochCommit) bool {
 			n.Hooks.OnEpochCommit(dc)
 		}
 	}
+	n.notifyChannelMembersChanged(ch.RoomID)
 	for _, tp := range closeTransports {
 		tp := tp
 		n.overlay.RemovePassive(tp)

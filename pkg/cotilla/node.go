@@ -27,39 +27,40 @@ type WebRTCTransport interface {
 
 // Hooks defines event callbacks for incoming room, overlay, call, and app distribution activities.
 type Hooks struct {
-	OnMessage            func(env *Envelope, plaintext []byte)
-	OnMessageEdit        func(env *Envelope, targetMsgID, newText string)
-	OnMessageDelete      func(env *Envelope, targetMsgID string)
-	OnAttachmentOffer    func(meta *AttachmentMeta)
-	OnAttachment         func(meta *AttachmentMeta, data []byte)
-	OnAttachmentProgress func(fileID string, receivedChunks, totalChunks int)
-	OnCallPresence       func(scopeID string, isDM bool, from string, payload *CallPresencePayload)
-	OnCallSignal         func(sig *CallSignalPayload)
-	OnSFrameKeysUpdated  func(scopeID string, isDM bool, bundle *SFrameKeyBundle)
-	OnCallPeerClosed     func(scopeID string, peerAddr string)
-	OnDirectInvite       func(invite *DirectInvite, payload *InvitePayload)
-	OnInviteResponse     func(res *InviteResponse)
-	OnPeerJoined         func(addr string)
-	OnPeerLeft           func(addr string)
-	OnRelayPayload       func(from, relayType string, payload []byte)
-	OnMemberEvicted      func(evictedPeer, evictor, reason string, epochID int64)
-	OnEpochCommit        func(commit *EpochCommit)
-	OnAnchorIntro        func(anchors []string, fallback bool)
-	OnAnchorDeficit      func(currentAnchors int, activePeers int)
-	OnAnchorSolicit      func(needed int)
-	OnChannelDiscovered  func(channelID string, peer string)
-	OnPeerCandidate      func(peers []string)
-	OnAppManifest        func(manifest *AppManifest, from string)
-	OnAppBundleReady     func(manifest *AppManifest, data []byte)
-	OnBinaryMessage      func(roomID, fromSessionPub, fromMasterPub string, payload []byte)
-	OnGroupProperties    func(roomID string, props *GroupProperties)
-	OnUserProfile        func(roomID string, profile *UserProfile)
-	OnAvatarReady        func(avatarHash, mime string, data []byte)
-	OnPairingRequest     func(req *PairingRequest, sasCode string)
-	OnPairingComplete    func(account *StoredAccount)
-	OnDeviceRevoked      func(roomID string, rev *DeviceRevocation)
-	OnAccountSyncUpdate  func(account *StoredAccount, cmd *AccountSyncCmd)
-	Log                  func(msg string)
+	OnMessage               func(env *Envelope, plaintext []byte)
+	OnMessageEdit           func(env *Envelope, targetMsgID, newText string)
+	OnMessageDelete         func(env *Envelope, targetMsgID string)
+	OnAttachmentOffer       func(meta *AttachmentMeta)
+	OnAttachment            func(meta *AttachmentMeta, data []byte)
+	OnAttachmentProgress    func(fileID string, receivedChunks, totalChunks int)
+	OnCallPresence          func(scopeID string, isDM bool, from string, payload *CallPresencePayload)
+	OnCallSignal            func(sig *CallSignalPayload)
+	OnSFrameKeysUpdated     func(scopeID string, isDM bool, bundle *SFrameKeyBundle)
+	OnCallPeerClosed        func(scopeID string, peerAddr string)
+	OnDirectInvite          func(invite *DirectInvite, payload *InvitePayload)
+	OnInviteResponse        func(res *InviteResponse)
+	OnPeerJoined            func(addr string)
+	OnPeerLeft              func(addr string)
+	OnRelayPayload          func(from, relayType string, payload []byte)
+	OnMemberEvicted         func(evictedPeer, evictor, reason string, epochID int64)
+	OnEpochCommit           func(commit *EpochCommit)
+	OnAnchorIntro           func(anchors []string, fallback bool)
+	OnAnchorDeficit         func(currentAnchors int, activePeers int)
+	OnAnchorSolicit         func(needed int)
+	OnChannelDiscovered     func(channelID string, peer string)
+	OnChannelMembersChanged func(roomID string)
+	OnPeerCandidate         func(peers []string)
+	OnAppManifest           func(manifest *AppManifest, from string)
+	OnAppBundleReady        func(manifest *AppManifest, data []byte)
+	OnBinaryMessage         func(roomID, fromSessionPub, fromMasterPub string, payload []byte)
+	OnGroupProperties       func(roomID string, props *GroupProperties)
+	OnUserProfile           func(roomID string, profile *UserProfile)
+	OnAvatarReady           func(avatarHash, mime string, data []byte)
+	OnPairingRequest        func(req *PairingRequest, sasCode string)
+	OnPairingComplete       func(account *StoredAccount)
+	OnDeviceRevoked         func(roomID string, rev *DeviceRevocation)
+	OnAccountSyncUpdate     func(account *StoredAccount, cmd *AccountSyncCmd)
+	Log                     func(msg string)
 }
 
 // ChatPayload is the plaintext content of an encrypted chat message or mutation envelope.
@@ -386,11 +387,61 @@ func (n *Node) AddPeer(addr string) {
 // excluding addr itself so we never immediately re-dial a peer that just disconnected.
 func (n *Node) RemovePeer(addr string) {
 	wasActive := n.overlay.RemoveActive(addr, !n.isEvictedEverywhere(addr))
+	type closedCallPeer struct {
+		scopeID  string
+		peerAddr string
+	}
+	var affectedRooms []string
+	var closedCalls []closedCallPeer
+
 	n.mu.Lock()
-	for _, m := range n.channelPeers {
-		delete(m, addr)
+	for roomID, m := range n.channelPeers {
+		ch := n.channels[roomID]
+		removed := false
+		if m[addr] {
+			delete(m, addr)
+			removed = true
+		}
+		if ch != nil {
+			if sessPub := ch.sessionByTransport[addr]; sessPub != "" {
+				if m[sessPub] {
+					delete(m, sessPub)
+					removed = true
+				}
+				if roster := n.callRoster[roomID]; roster != nil && roster[sessPub] != nil {
+					delete(roster, sessPub)
+				}
+				if sess := n.activeCalls[roomID]; sess != nil && sess.Peers[sessPub] != nil {
+					delete(sess.Peers, sessPub)
+					closedCalls = append(closedCalls, closedCallPeer{scopeID: roomID, peerAddr: sessPub})
+				}
+			}
+		}
+		if removed {
+			affectedRooms = append(affectedRooms, roomID)
+		}
+	}
+	for _, roster := range n.callRoster {
+		if roster != nil && roster[addr] != nil {
+			delete(roster, addr)
+		}
+	}
+	for scopeID, sess := range n.activeCalls {
+		if sess != nil && sess.Peers[addr] != nil {
+			delete(sess.Peers, addr)
+			closedCalls = append(closedCalls, closedCallPeer{scopeID: scopeID, peerAddr: addr})
+		}
 	}
 	n.mu.Unlock()
+
+	if n.Hooks.OnCallPeerClosed != nil {
+		for _, cc := range closedCalls {
+			n.Hooks.OnCallPeerClosed(cc.scopeID, cc.peerAddr)
+		}
+	}
+	for _, rid := range affectedRooms {
+		n.notifyChannelMembersChanged(rid)
+	}
 	if wasActive && !n.IsGatewayPeer(addr) {
 		if n.Hooks.OnPeerLeft != nil {
 			n.Hooks.OnPeerLeft(addr)
@@ -511,6 +562,7 @@ func (n *Node) joinTypedChannelWithGroupType(roomID string, key RoomKey, kind Ch
 			ch.groupType = invite.GroupProps.Type
 		}
 	}
+	n.seedOwnProfileLocked(ch)
 	n.mu.Unlock()
 
 	go n.BroadcastPeerInfo()

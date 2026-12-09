@@ -121,8 +121,13 @@
       this._workerAcks = new Map();
       this._workerStatsResolvers = new Map();
       this._localAudioTrack = null;
+      this._localCamTrack = null;
+      this._localCamParams = null;
+      this._localScreenTrack = null;
+      this._localScreenParams = null;
       this._localVideoTrack = null;
       this._localVideoKind = null;
+      this._localVideoParams = null;
 
       this._listeners = new Map();
     }
@@ -787,6 +792,12 @@
         });
       }
 
+      if (wasm.setOnChannelMembersChanged) {
+        wasm.setOnChannelMembersChanged((roomID) => {
+          this._emit("channelMembersChanged", { roomID });
+        });
+      }
+
       wasm.setOnOpen((addr) => {
         if (this.isEvicted) return;
         if (this.reconnectTimer) {
@@ -996,10 +1007,10 @@
       return parseCotillaJSON(this._wasm().respondDirectInvite(rawInviteJSON, !!accept));
     }
 
-    registerDMSession(roomID, roomKey, peerAddr = "") {
+    registerDMSession(roomID, roomKey, peerAddr = "", peerMasterPub = "") {
       const wasm = this._wasm();
       if (wasm.registerDMSession) {
-        return parseCotillaJSON(wasm.registerDMSession(roomID, roomKey, peerAddr || ""));
+        return parseCotillaJSON(wasm.registerDMSession(roomID, roomKey, peerAddr || "", peerMasterPub || ""));
       }
       return null;
     }
@@ -1215,29 +1226,58 @@
       return res;
     }
 
-    async setLocalMediaTracks({ audioTrack, videoTrack, videoKind, videoParams } = {}) {
+    async setLocalMediaTracks({ audioTrack, camTrack, screenTrack, camParams, screenParams, videoTrack, videoKind, videoParams } = {}) {
       if (audioTrack !== undefined) {
         this._localAudioTrack = audioTrack || null;
+      }
+      if (camTrack !== undefined) {
+        this._localCamTrack = camTrack || null;
+      }
+      if (screenTrack !== undefined) {
+        this._localScreenTrack = screenTrack || null;
+      }
+      if (camParams !== undefined) {
+        this._localCamParams = camParams || null;
+      }
+      if (screenParams !== undefined) {
+        this._localScreenParams = screenParams || null;
       }
       if (videoTrack !== undefined) {
         this._localVideoTrack = videoTrack || null;
         this._localVideoKind = videoKind || null;
+        if (camTrack === undefined && videoKind !== "screen") {
+          this._localCamTrack = videoTrack || null;
+        }
+        if (screenTrack === undefined && videoKind === "screen") {
+          this._localScreenTrack = videoTrack || null;
+        }
       }
       if (videoParams !== undefined) {
         this._localVideoParams = videoParams || null;
+        if (camParams === undefined) {
+          this._localCamParams = videoParams || null;
+        }
       }
       for (const scopeID of this.activeCalls.keys()) {
         await this._syncLocalTracksForScope(scopeID);
       }
     }
 
-    async updateVideoSenderParameters(videoParams) {
-      this._localVideoParams = videoParams || null;
+    async updateVideoSenderParameters(videoParams, mediaKind = "video") {
+      if (mediaKind === "screen") {
+        this._localScreenParams = videoParams || null;
+      } else {
+        this._localCamParams = videoParams || null;
+        this._localVideoParams = videoParams || null;
+      }
       for (const entry of this.callPCs.values()) {
-        if (entry.closed || !entry.videoSender) continue;
-        const track = entry.videoSender.track || this._localVideoTrack;
-        if (track) {
-          await this._applyVideoSenderParameters(entry.videoSender, track, this._localVideoParams);
+        if (entry.closed) continue;
+        const sender = mediaKind === "screen" ? entry.screenSender : (entry.camSender || entry.videoSender);
+        if (!sender) continue;
+        const track = sender.track || (mediaKind === "screen" ? this._localScreenTrack : this._localCamTrack);
+        const params = mediaKind === "screen" ? this._localScreenParams : (this._localCamParams || this._localVideoParams);
+        if (track && params) {
+          await this._applyVideoSenderParameters(sender, track, params);
         }
       }
     }
@@ -1246,7 +1286,8 @@
       const call = this.activeCalls.get(scopeID);
       if (!call) return;
       const wantAudio = !call.opts.listenOnly && !!call.opts.audio && this._localAudioTrack ? this._localAudioTrack : null;
-      const wantVideo = !call.opts.listenOnly && (!!call.opts.video || !!call.opts.screen) && this._localVideoTrack ? this._localVideoTrack : null;
+      const wantCam = !call.opts.listenOnly && !!call.opts.video && this._localCamTrack ? this._localCamTrack : null;
+      const wantScreen = !call.opts.listenOnly && !!call.opts.screen && this._localScreenTrack ? this._localScreenTrack : null;
 
       for (const entry of this.callPCs.values()) {
         if (entry.scopeID !== scopeID || entry.closed) continue;
@@ -1256,11 +1297,21 @@
             await this._applyAudioSenderParameters(entry.audioSender);
           } catch {}
         }
-        if (entry.videoSender && typeof entry.videoSender.replaceTrack === "function") {
+        const camSender = entry.camSender || entry.videoSender;
+        if (camSender && typeof camSender.replaceTrack === "function") {
           try {
-            await entry.videoSender.replaceTrack(wantVideo);
-            if (wantVideo && this._localVideoParams) {
-              await this._applyVideoSenderParameters(entry.videoSender, wantVideo, this._localVideoParams);
+            await camSender.replaceTrack(wantCam);
+            const camP = this._localCamParams || this._localVideoParams;
+            if (wantCam && camP) {
+              await this._applyVideoSenderParameters(camSender, wantCam, camP);
+            }
+          } catch {}
+        }
+        if (entry.screenSender && typeof entry.screenSender.replaceTrack === "function") {
+          try {
+            await entry.screenSender.replaceTrack(wantScreen);
+            if (wantScreen && this._localScreenParams) {
+              await this._applyVideoSenderParameters(entry.screenSender, wantScreen, this._localScreenParams);
             }
           } catch {}
         }
@@ -1293,16 +1344,21 @@
         direction,
         mediaKind,
       };
-      if (typeof TransformCtor === "function" && "transform" in rtpObject) {
-        rtpObject.transform = new TransformCtor(worker, opts);
-        return;
-      }
-      if (typeof rtpObject.createEncodedStreams === "function") {
-        const { readable, writable } = rtpObject.createEncodedStreams();
-        worker.postMessage(
-          { type: "attachStreams", readable, writable, ...opts },
-          [readable, writable]
-        );
+      try {
+        if (typeof TransformCtor === "function" && "transform" in rtpObject) {
+          rtpObject.transform = new TransformCtor(worker, opts);
+          return;
+        }
+        if (typeof rtpObject.createEncodedStreams === "function") {
+          const { readable, writable } = rtpObject.createEncodedStreams();
+          worker.postMessage(
+            { type: "attachStreams", readable, writable, ...opts },
+            [readable, writable]
+          );
+        }
+      } catch (err) {
+        console.warn("sframe transform attach error", direction, mediaKind, err);
+        this._emit("callError", { scopeID: entry.scopeID, peerAddr: entry.peerAddr, op: "attachSFrameTransform", error: String(err) });
       }
     }
 
@@ -1411,7 +1467,12 @@
         peerAddr,
         pc,
         audioSender: null,
+        camSender: null,
         videoSender: null,
+        screenSender: null,
+        remoteAudioStream: typeof rootScope.MediaStream === "function" ? new rootScope.MediaStream() : null,
+        remoteCamStream: typeof rootScope.MediaStream === "function" ? new rootScope.MediaStream() : null,
+        remoteScreenStream: typeof rootScope.MediaStream === "function" ? new rootScope.MediaStream() : null,
         remoteStream: typeof rootScope.MediaStream === "function" ? new rootScope.MediaStream() : null,
         pendingCandidates: [],
         makingOffer: false,
@@ -1444,17 +1505,47 @@
 
       pc.ontrack = (ev) => {
         if (entry.closed || !ev || !ev.track) return;
-        const kind = ev.track.kind === "video" ? "video" : "audio";
+        const trackKind = ev.track.kind === "video" ? "video" : "audio";
+        let mediaKind = trackKind;
+        if (trackKind === "video") {
+          const mid = ev.transceiver && ev.transceiver.mid != null ? String(ev.transceiver.mid) : "";
+          const trackId = String(ev.track.id || "");
+          if (trackId.startsWith("screen-") || mid === "2") {
+            mediaKind = "screen";
+          } else if (pc.getTransceivers) {
+            const videoTrs = pc.getTransceivers().filter((t) => {
+              const k = (t.receiver && t.receiver.track && t.receiver.track.kind) ||
+                (t.sender && t.sender.track && t.sender.track.kind) || "";
+              return k === "video";
+            });
+            const idx = ev.transceiver ? videoTrs.indexOf(ev.transceiver) : -1;
+            if (idx >= 1) {
+              mediaKind = "screen";
+            }
+          }
+        }
         if (ev.receiver) {
-          this._attachSFrameTransform(entry, ev.receiver, "decrypt", kind);
+          this._attachSFrameTransform(entry, ev.receiver, "decrypt", mediaKind);
         }
         if (ev.transceiver && ev.transceiver.sender) {
-          if (kind === "audio" && !entry.audioSender) {
+          if (mediaKind === "audio" && !entry.audioSender) {
             entry.audioSender = ev.transceiver.sender;
-          } else if (kind === "video" && !entry.videoSender) {
+          } else if (mediaKind === "video" && !entry.camSender) {
+            entry.camSender = ev.transceiver.sender;
             entry.videoSender = ev.transceiver.sender;
+          } else if (mediaKind === "screen" && !entry.screenSender) {
+            entry.screenSender = ev.transceiver.sender;
           }
-          this._attachSFrameTransform(entry, ev.transceiver.sender, "encrypt", kind);
+          this._attachSFrameTransform(entry, ev.transceiver.sender, "encrypt", mediaKind);
+        }
+        const targetStream = mediaKind === "screen"
+          ? entry.remoteScreenStream
+          : (mediaKind === "video" ? entry.remoteCamStream : entry.remoteAudioStream);
+        if (targetStream) {
+          const exists = targetStream.getTracks().some((t) => t.id === ev.track.id);
+          if (!exists) {
+            targetStream.addTrack(ev.track);
+          }
         }
         if (entry.remoteStream) {
           const exists = entry.remoteStream.getTracks().some((t) => t.id === ev.track.id);
@@ -1465,9 +1556,13 @@
         this._emit("callRemoteTrack", {
           scopeID,
           peerAddr,
-          kind,
+          kind: trackKind,
+          mediaKind,
           track: ev.track,
-          stream: entry.remoteStream,
+          stream: targetStream || entry.remoteStream,
+          audioStream: entry.remoteAudioStream,
+          camStream: entry.remoteCamStream,
+          screenStream: entry.remoteScreenStream,
           streams: ev.streams || [],
         });
       };
@@ -1475,22 +1570,33 @@
       if (initTransceivers && typeof pc.addTransceiver === "function") {
         const call = this.activeCalls.get(scopeID);
         const sendAudio = call && !call.opts.listenOnly && call.opts.audio && this._localAudioTrack ? this._localAudioTrack : null;
-        const sendVideo = call && !call.opts.listenOnly && (call.opts.video || call.opts.screen) && this._localVideoTrack ? this._localVideoTrack : null;
+        const sendCam = call && !call.opts.listenOnly && call.opts.video && this._localCamTrack ? this._localCamTrack : null;
+        const sendScreen = call && !call.opts.listenOnly && call.opts.screen && this._localScreenTrack ? this._localScreenTrack : null;
 
+        // Deterministic 3-transceiver layout: mid 0 = audio, mid 1 = cam video, mid 2 = screen video.
         const audioTr = pc.addTransceiver(sendAudio || "audio", {
           direction: "sendrecv",
           sendEncodings: [{ maxBitrate: 64000 }],
         });
-        const videoTr = pc.addTransceiver(sendVideo || "video", { direction: "sendrecv" });
+        const camTr = pc.addTransceiver(sendCam || "video", { direction: "sendrecv" });
+        const screenTr = pc.addTransceiver(sendScreen || "video", { direction: "sendrecv" });
         entry.audioSender = audioTr.sender;
-        entry.videoSender = videoTr.sender;
+        entry.camSender = camTr.sender;
+        entry.videoSender = camTr.sender;
+        entry.screenSender = screenTr.sender;
         this._attachSFrameTransform(entry, audioTr.sender, "encrypt", "audio");
         this._attachSFrameTransform(entry, audioTr.receiver, "decrypt", "audio");
-        this._attachSFrameTransform(entry, videoTr.sender, "encrypt", "video");
-        this._attachSFrameTransform(entry, videoTr.receiver, "decrypt", "video");
+        this._attachSFrameTransform(entry, camTr.sender, "encrypt", "video");
+        this._attachSFrameTransform(entry, camTr.receiver, "decrypt", "video");
+        this._attachSFrameTransform(entry, screenTr.sender, "encrypt", "screen");
+        this._attachSFrameTransform(entry, screenTr.receiver, "decrypt", "screen");
         this._applyCodecPreferences(pc);
-        if (sendVideo && this._localVideoParams) {
-          void this._applyVideoSenderParameters(entry.videoSender, sendVideo, this._localVideoParams);
+        const camP = this._localCamParams || this._localVideoParams;
+        if (sendCam && camP) {
+          void this._applyVideoSenderParameters(entry.camSender, sendCam, camP);
+        }
+        if (sendScreen && this._localScreenParams) {
+          void this._applyVideoSenderParameters(entry.screenSender, sendScreen, this._localScreenParams);
         }
       }
 
@@ -1502,13 +1608,15 @@
       const transceivers = pc.getTransceivers ? pc.getTransceivers() : [];
       const call = this.activeCalls.get(entry.scopeID);
       const sendAudio = call && !call.opts.listenOnly && call.opts.audio && this._localAudioTrack ? this._localAudioTrack : null;
-      const sendVideo = call && !call.opts.listenOnly && (call.opts.video || call.opts.screen) && this._localVideoTrack ? this._localVideoTrack : null;
+      const sendCam = call && !call.opts.listenOnly && call.opts.video && this._localCamTrack ? this._localCamTrack : null;
+      const sendScreen = call && !call.opts.listenOnly && call.opts.screen && this._localScreenTrack ? this._localScreenTrack : null;
 
+      let videoIdx = 0;
       for (const tr of transceivers) {
         if (!tr) continue;
         const kind = (tr.receiver && tr.receiver.track && tr.receiver.track.kind) ||
           (tr.sender && tr.sender.track && tr.sender.track.kind) ||
-          (tr.mid && String(tr.mid).includes("1") ? "video" : "audio");
+          (tr.mid && (String(tr.mid) === "1" || String(tr.mid) === "2") ? "video" : "audio");
         tr.direction = "sendrecv";
         if (kind === "audio") {
           entry.audioSender = tr.sender;
@@ -1518,13 +1626,23 @@
             tr.sender.replaceTrack(sendAudio).catch(() => {});
           }
         } else if (kind === "video") {
-          entry.videoSender = tr.sender;
-          this._attachSFrameTransform(entry, tr.sender, "encrypt", "video");
-          this._attachSFrameTransform(entry, tr.receiver, "decrypt", "video");
+          const isScreen = videoIdx >= 1 || String(tr.mid || "") === "2";
+          videoIdx++;
+          const mediaKind = isScreen ? "screen" : "video";
+          const trackToSend = isScreen ? sendScreen : sendCam;
+          const paramsToApply = isScreen ? this._localScreenParams : (this._localCamParams || this._localVideoParams);
+          if (isScreen) {
+            entry.screenSender = tr.sender;
+          } else {
+            entry.camSender = tr.sender;
+            entry.videoSender = tr.sender;
+          }
+          this._attachSFrameTransform(entry, tr.sender, "encrypt", mediaKind);
+          this._attachSFrameTransform(entry, tr.receiver, "decrypt", mediaKind);
           if (tr.sender && typeof tr.sender.replaceTrack === "function") {
-            tr.sender.replaceTrack(sendVideo).then(() => {
-              if (sendVideo && this._localVideoParams) {
-                return this._applyVideoSenderParameters(tr.sender, sendVideo, this._localVideoParams);
+            tr.sender.replaceTrack(trackToSend).then(() => {
+              if (trackToSend && paramsToApply) {
+                return this._applyVideoSenderParameters(tr.sender, trackToSend, paramsToApply);
               }
             }).catch(() => {});
           }
@@ -1655,7 +1773,8 @@
       }
 
       if (sig.kind === "offer") {
-        const polite = !this.me || this.me.address > from;
+        const selfAddr = this._callSelfAddr(scopeID, !!sig.is_dm);
+        const polite = !selfAddr || selfAddr > from;
         let entry = this.callPCs.get(this._callKey(scopeID, from));
         if (entry && !entry.closed && (entry.makingOffer || entry.pc.signalingState !== "stable")) {
           if (!polite) {
@@ -1667,20 +1786,30 @@
         if (!entry || entry.closed) {
           entry = this._getOrCreateCallPC(scopeID, from, false);
         }
-        await entry.pc.setRemoteDescription({ type: "offer", sdp: sig.payload });
-        this._wireAnswererTransceivers(entry);
-        await this._flushPendingCandidates(entry);
-        const answer = await entry.pc.createAnswer();
-        if (entry.closed) return;
-        await entry.pc.setLocalDescription(answer);
-        await this._applyAudioSenderParameters(entry.audioSender);
-        if (entry.videoSender && (entry.videoSender.track || this._localVideoTrack) && this._localVideoParams) {
-          await this._applyVideoSenderParameters(entry.videoSender, entry.videoSender.track || this._localVideoTrack, this._localVideoParams);
-        }
-        const sdpStr = entry.pc.localDescription ? entry.pc.localDescription.sdp : answer.sdp;
-        const wasm = this._wasm();
-        if (wasm.sendCallSignal) {
-          parseCotillaJSON(wasm.sendCallSignal(scopeID, from, "answer", sdpStr));
+        try {
+          await entry.pc.setRemoteDescription({ type: "offer", sdp: sig.payload });
+          this._wireAnswererTransceivers(entry);
+          await this._flushPendingCandidates(entry);
+          const answer = await entry.pc.createAnswer();
+          if (entry.closed) return;
+          await entry.pc.setLocalDescription(answer);
+          await this._applyAudioSenderParameters(entry.audioSender);
+          const camSender = entry.camSender || entry.videoSender;
+          const camP = this._localCamParams || this._localVideoParams;
+          if (camSender && (camSender.track || this._localCamTrack) && camP) {
+            await this._applyVideoSenderParameters(camSender, camSender.track || this._localCamTrack, camP);
+          }
+          if (entry.screenSender && (entry.screenSender.track || this._localScreenTrack) && this._localScreenParams) {
+            await this._applyVideoSenderParameters(entry.screenSender, entry.screenSender.track || this._localScreenTrack, this._localScreenParams);
+          }
+          const sdpStr = entry.pc.localDescription ? entry.pc.localDescription.sdp : answer.sdp;
+          const wasm = this._wasm();
+          if (wasm.sendCallSignal) {
+            parseCotillaJSON(wasm.sendCallSignal(scopeID, from, "answer", sdpStr));
+          }
+        } catch (err) {
+          console.warn("call offer processing error", scopeID, from, err);
+          this._emit("callError", { scopeID, peerAddr: from, op: "processOffer", error: String(err) });
         }
         return;
       }
@@ -1689,12 +1818,25 @@
       if (!entry || entry.closed) return;
 
       if (sig.kind === "answer") {
-        await entry.pc.setRemoteDescription({ type: "answer", sdp: sig.payload });
-        await this._applyAudioSenderParameters(entry.audioSender);
-        if (entry.videoSender && (entry.videoSender.track || this._localVideoTrack) && this._localVideoParams) {
-          await this._applyVideoSenderParameters(entry.videoSender, entry.videoSender.track || this._localVideoTrack, this._localVideoParams);
+        try {
+          if (entry.pc.signalingState !== "have-local-offer") {
+            return;
+          }
+          await entry.pc.setRemoteDescription({ type: "answer", sdp: sig.payload });
+          await this._applyAudioSenderParameters(entry.audioSender);
+          const camSender = entry.camSender || entry.videoSender;
+          const camP = this._localCamParams || this._localVideoParams;
+          if (camSender && (camSender.track || this._localCamTrack) && camP) {
+            await this._applyVideoSenderParameters(camSender, camSender.track || this._localCamTrack, camP);
+          }
+          if (entry.screenSender && (entry.screenSender.track || this._localScreenTrack) && this._localScreenParams) {
+            await this._applyVideoSenderParameters(entry.screenSender, entry.screenSender.track || this._localScreenTrack, this._localScreenParams);
+          }
+          await this._flushPendingCandidates(entry);
+        } catch (err) {
+          console.warn("call answer processing error", scopeID, from, err);
+          this._emit("callError", { scopeID, peerAddr: from, op: "processAnswer", error: String(err) });
         }
-        await this._flushPendingCandidates(entry);
       } else if (sig.kind === "candidate") {
         let cand;
         try {

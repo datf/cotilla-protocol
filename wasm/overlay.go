@@ -314,6 +314,7 @@ func jsShutdown(this js.Value, args []js.Value) any {
 	jsOnAnchorDeficit = js.Undefined()
 	jsOnAnchorSolicit = js.Undefined()
 	jsOnChannelDiscovered = js.Undefined()
+	jsOnChannelMembersChanged = js.Undefined()
 	jsOnAppManifest = js.Undefined()
 	jsOnAppBundleReady = js.Undefined()
 
