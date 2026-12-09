@@ -497,12 +497,14 @@ func TestSecurity_H3_ReconnectF5ReAdmittedAndOutOfOrderWelcome(t *testing.T) {
 	dave, _ := newTestNode(t, "h3-dave-seed", roomID, roomKey, cfg, Hooks{})
 	dave.SetChannelInvite(invA)
 	alice.SetPeerEncKey(dave.Address(), dave.ID.EncAddress())
+	daveSess := dave.ChannelSessionAddress(roomID)
+	aliceSess := alice.ChannelSessionAddress(roomID)
 	alice.mu.Lock()
-	alice.peerKeyPackages[dave.Address()] = dave.myKeyPackage
-	alice.peerInviters[dave.Address()] = alice.Address()
+	alice.peerKeyPackages[daveSess] = dave.myKeyPackage
+	alice.peerInviters[daveSess] = aliceSess
 	alice.mu.Unlock()
 
-	addCommit, err := alice.admitMemberToTreeKEMInChannel(alice.RoomID, dave.Address(), dave.myKeyPackage)
+	addCommit, err := alice.admitMemberToTreeKEMInChannel(alice.RoomID, daveSess, dave.myKeyPackage)
 	if err != nil {
 		t.Fatalf("admit Dave failed: %v", err)
 	}

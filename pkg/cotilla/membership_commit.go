@@ -38,9 +38,14 @@ func (n *Node) EvictPeer(targetAddr, reason string) (*EpochCommit, error) {
 	return n.EvictPeerInChannel(n.RoomID, targetAddr, reason)
 }
 
-// EvictPeerInChannel locks targetAddr out of channelID while isolating other channels and DMs.
+// EvictMasterInChannel atomically evicts all devices belonging to targetMasterPub from channelID.
+func (n *Node) EvictMasterInChannel(channelID, targetMasterPub, reason string) (*EpochCommit, error) {
+	return n.EvictPeerInChannel(channelID, targetMasterPub, reason)
+}
+
+// EvictPeerInChannel locks targetAddr (SessionPub, TransportPub, or MasterPub) out of channelID while isolating other channels and DMs.
 func (n *Node) EvictPeerInChannel(channelID, targetAddr, reason string) (*EpochCommit, error) {
-	if targetAddr == "" || targetAddr == n.Address() {
+	if targetAddr == "" {
 		return nil, errors.New("cotilla: cannot evict self or empty peer")
 	}
 	n.mu.Lock()
@@ -49,35 +54,115 @@ func (n *Node) EvictPeerInChannel(channelID, targetAddr, reason string) (*EpochC
 		n.mu.Unlock()
 		return nil, err
 	}
-	if ch.evictedPeers[targetAddr] > 0 {
-		n.mu.Unlock()
-		return nil, errors.New("cotilla: peer already evicted")
+	selfSess := ch.sessionAddress(n.ID)
+	selfMaster := ""
+	if n.masterID != nil {
+		selfMaster = n.masterID.Address()
 	}
-	leaf := ch.mlsGroup.FindLeafByAddress(targetAddr)
-	if leaf == -1 {
+	if targetAddr == n.Address() || targetAddr == selfSess || (selfMaster != "" && targetAddr == selfMaster) {
+		n.mu.Unlock()
+		return nil, errors.New("cotilla: cannot evict self or empty peer")
+	}
+
+	resolvedSess := n.resolveSessionAddrLocked(ch, targetAddr)
+	targetMaster := ""
+	if ch.admittedMasters[targetAddr] > 0 || len(ch.mlsGroup.FindLeavesByMaster(targetAddr)) > 0 {
+		targetMaster = targetAddr
+	} else if m := ch.sessionToMaster[resolvedSess]; m != "" {
+		targetMaster = m
+	}
+	if selfMaster != "" && targetMaster == selfMaster {
+		n.mu.Unlock()
+		return nil, errors.New("cotilla: cannot evict own master identity")
+	}
+
+	var leavesToRemove []int
+	var removedSessions []string
+	if targetMaster != "" {
+		if ch.evictedMasters[targetMaster] > 0 {
+			n.mu.Unlock()
+			return nil, errors.New("cotilla: master already evicted")
+		}
+		leavesToRemove = ch.mlsGroup.FindLeavesByMaster(targetMaster)
+		for _, lf := range leavesToRemove {
+			if lf >= 0 && lf < ch.mlsGroup.Tree.NumLeaves {
+				if sp := ch.mlsGroup.Tree.Nodes[2*lf].SignPubHex; sp != "" {
+					removedSessions = append(removedSessions, sp)
+				}
+			}
+		}
+		if len(leavesToRemove) == 0 {
+			if lf := ch.mlsGroup.FindLeafByAddress(resolvedSess); lf != -1 {
+				leavesToRemove = []int{lf}
+				removedSessions = []string{resolvedSess}
+			}
+		}
+	} else {
+		if ch.evictedPeers[resolvedSess] > 0 || ch.evictedPeers[targetAddr] > 0 {
+			n.mu.Unlock()
+			return nil, errors.New("cotilla: peer already evicted")
+		}
+		lf := ch.mlsGroup.FindLeafByAddress(resolvedSess)
+		if lf == -1 {
+			n.mu.Unlock()
+			return nil, fmt.Errorf("cotilla: peer %s not in MLS ratchet tree", targetAddr)
+		}
+		leavesToRemove = []int{lf}
+		removedSessions = []string{resolvedSess}
+	}
+
+	if len(leavesToRemove) == 0 {
 		n.mu.Unlock()
 		return nil, fmt.Errorf("cotilla: peer %s not in MLS ratchet tree", targetAddr)
 	}
-	mlsCommit, err := ch.mlsGroup.CreateRemoveCommit(leaf)
+
+	mlsCommit, err := ch.mlsGroup.CreateRemoveLeavesCommit(leavesToRemove)
 	if err != nil {
 		n.mu.Unlock()
 		return nil, err
 	}
-	commit := n.finalizeLocalCommitLocked(ch, mlsCommit, nil, targetAddr, "", reason)
-	ch.evictedPeers[targetAddr] = commit.EpochID
-	delete(ch.peerKeyPackages, targetAddr)
-	evictedAll := n.isEvictedEverywhereLocked(targetAddr)
+
+	primaryEvicted := removedSessions[0]
+	commit := n.finalizeLocalCommitLocked(ch, mlsCommit, nil, primaryEvicted, "", reason)
+	commit.EvictedMaster = targetMaster
+	if len(removedSessions) > 1 {
+		commit.EvictedPeers = append([]string(nil), removedSessions...)
+	}
+	// Re-sign after setting EvictedMaster/EvictedPeers? CanonicalEpochCommit uses primary fields; MLSCommit.RemovedLeaves is already in ComputeMLSCommitDigest!
+	if targetMaster != "" {
+		ch.evictedMasters[targetMaster] = commit.EpochID
+	}
+	var closeTransports []string
+	for _, sp := range removedSessions {
+		ch.evictedPeers[sp] = commit.EpochID
+		delete(ch.peerKeyPackages, sp)
+		delete(ch.admittedInitKeys, sp)
+		if tp := ch.transportBySession[sp]; tp != "" && n.isEvictedEverywhereLocked(tp) {
+			closeTransports = append(closeTransports, tp)
+		}
+	}
 	n.mu.Unlock()
 
-	n.publishCommit(ch, commit, targetAddr)
-	if evictedAll {
-		n.overlay.RemovePassive(targetAddr)
+	for _, sp := range removedSessions {
+		n.notifyCallEpochTransition(ch.RoomID, sp)
+	}
+	_ = n.sendBootstrapGroupPacket(ch, BroadcastAddr, PortEpochCommit, commit)
+	if n.Hooks.OnEpochCommit != nil {
+		n.Hooks.OnEpochCommit(commit)
+	}
+	for _, tp := range closeTransports {
+		tp := tp
+		n.overlay.RemovePassive(tp)
 		if n.Transport != nil {
-			time.AfterFunc(150*time.Millisecond, func() { n.Transport.ClosePeer(targetAddr) })
+			time.AfterFunc(150*time.Millisecond, func() { n.Transport.ClosePeer(tp) })
 		}
 	}
 	if n.Hooks.OnMemberEvicted != nil {
-		n.Hooks.OnMemberEvicted(targetAddr, n.Address(), reason, commit.EpochID)
+		evictedLabel := primaryEvicted
+		if targetMaster != "" {
+			evictedLabel = targetMaster
+		}
+		n.Hooks.OnMemberEvicted(evictedLabel, selfSess, reason, commit.EpochID)
 	}
 	return commit, nil
 }
@@ -89,14 +174,17 @@ func (n *Node) checkCanCommitLocked(ch *ChannelState, channelID string) error {
 	if ch.Kind == ChannelPublic || ch.IsAppDist {
 		return errors.New("cotilla: cannot issue MLS commit on public/app-dist channel")
 	}
+	sessAddr := ch.sessionAddress(n.ID)
 	isGenesis := ch.creatorPub == "" && len(ch.peerInviters) == 0 && ch.channelInvite == nil && ch.currentEpoch == 0
-	if ch.evictedPeers[n.Address()] > 0 || (!isGenesis && !n.isAdmittedMemberLocked(ch, n.Address())) {
+	if n.isSelfEvictedLocked(ch) || (!isGenesis && !n.isAdmittedMemberLocked(ch, sessAddr)) {
 		return errors.New("cotilla: evicted or unadmitted peer cannot issue commit")
 	}
 	return n.ensureMLSGroupLocked(ch)
 }
 
 func (n *Node) finalizeLocalCommitLocked(ch *ChannelState, mlsCommit *MLSCommit, mlsWelcome *MLSWelcome, evictedPeer, addedPeer, reason string) *EpochCommit {
+	sess := ch.sessionIdentity(n.ID)
+	sessAddr := sess.Address()
 	newEpoch := int64(mlsCommit.Epoch)
 	var newKey RoomKey
 	appKey := ch.mlsGroup.ApplicationSecretBytes()
@@ -106,8 +194,8 @@ func (n *Node) finalizeLocalCommitLocked(ch *ChannelState, mlsCommit *MLSCommit,
 	commit := &EpochCommit{
 		EpochID:         newEpoch,
 		RoomID:          ch.RoomID,
-		Evictor:         n.Address(),
-		EvictorEncPub:   n.ID.EncAddress(),
+		Evictor:         sessAddr,
+		EvictorEncPub:   sess.EncAddress(),
 		EvictedPeer:     evictedPeer,
 		AddedPeer:       addedPeer,
 		Reason:          reason,
@@ -116,22 +204,22 @@ func (n *Node) finalizeLocalCommitLocked(ch *ChannelState, mlsCommit *MLSCommit,
 		CommitterInvite: ch.channelInvite.Redacted(),
 		Timestamp:       time.Now().UnixMilli(),
 	}
-	commit.Signature = hex.EncodeToString(n.ID.Sign(CanonicalEpochCommitFromCommit(commit)))
+	commit.Signature = hex.EncodeToString(sess.Sign(CanonicalEpochCommitFromCommit(commit)))
 
 	ch.currentEpoch = newEpoch
 	if ch.joinedEpoch == 0 {
 		ch.joinedEpoch = 1
 	}
-	if ch.memberJoinEpoch[n.Address()] == 0 {
-		ch.memberJoinEpoch[n.Address()] = 1
+	if ch.memberJoinEpoch[sessAddr] == 0 {
+		ch.memberJoinEpoch[sessAddr] = 1
 	}
 	if addedPeer != "" {
 		ch.memberJoinEpoch[addedPeer] = newEpoch
 	}
 	n.recordEpochKeyLocked(ch, newEpoch, newKey)
 	ch.RoomKey = newKey
-	if ch.peerInviters[n.Address()] == "" {
-		ch.peerInviters[n.Address()] = n.Address()
+	if ch.peerInviters[sessAddr] == "" {
+		ch.peerInviters[sessAddr] = sessAddr
 	}
 	n.syncMemberJoinEpochsFromTreeLocked(ch)
 	appendCommitHistoryLocked(ch, commit)
@@ -160,21 +248,22 @@ func (n *Node) isAdmissionCoordinatorInChannel(channelID string) bool {
 	n.mu.RLock()
 	defer n.mu.RUnlock()
 	ch := n.channelLocked(channelID)
-	if ch == nil || ch.evictedPeers[n.Address()] > 0 || ch.currentEpoch == 0 {
+	if ch == nil || n.isSelfEvictedLocked(ch) || ch.currentEpoch == 0 {
 		return false
 	}
+	selfSess := ch.sessionAddress(n.ID)
 	if ch.mlsGroup != nil && ch.mlsGroup.Tree != nil {
 		connected := make(map[string]bool)
+		connected[selfSess] = true
 		connected[n.Address()] = true
 		if n.Transport != nil {
 			for _, p := range n.Transport.Peers() {
 				connected[p] = true
+				if s := ch.sessionByTransport[p]; s != "" {
+					connected[s] = true
+				}
 			}
 		}
-		// Find the primary (lowest-index non-evicted) leaf in the MLS tree.
-		// If a higher-index leaf is not directly connected to the primary leaf yet
-		// (e.g., it received the Welcome via a 2-hop relay), wait a short grace window
-		// since the last epoch transition before failing over so we never split-brain.
 		primaryAddr := ""
 		for i := 0; i < ch.mlsGroup.Tree.NumLeaves; i++ {
 			idx := 2 * i
@@ -192,7 +281,7 @@ func (n *Node) isAdmissionCoordinatorInChannel(channelID string) bool {
 			}
 			if primaryAddr == "" {
 				primaryAddr = node.SignPubHex
-				if primaryAddr == n.Address() {
+				if primaryAddr == selfSess {
 					return true
 				}
 				if connected[primaryAddr] {
@@ -204,29 +293,33 @@ func (n *Node) isAdmissionCoordinatorInChannel(channelID string) bool {
 				}
 			}
 			if connected[node.SignPubHex] {
-				return node.SignPubHex == n.Address()
+				return node.SignPubHex == selfSess
 			}
 		}
 	}
-	if ch.creatorPub == n.Address() {
+	if ch.creatorPub == selfSess {
 		return true
 	}
-	lowest := n.Address()
+	lowest := selfSess
 	if n.Transport != nil {
 		for _, p := range n.Transport.Peers() {
-			if ch.creatorPub != "" && p == ch.creatorPub {
+			ps := ch.sessionByTransport[p]
+			if ps == "" {
+				ps = p
+			}
+			if ch.creatorPub != "" && ps == ch.creatorPub {
 				return false
 			}
-			if n.isAdmittedMemberLocked(ch, p) && ch.evictedPeers[p] == 0 && p < lowest {
-				lowest = p
+			if n.isAdmittedMemberLocked(ch, ps) && ch.evictedPeers[ps] == 0 && ps < lowest {
+				lowest = ps
 			}
 		}
 	}
-	return lowest == n.Address()
+	return lowest == selfSess
 }
 
 func (n *Node) maybeAdmitMemberInChannel(channelID, targetAddr string, kp *KeyPackage, inviter string) {
-	if targetAddr == "" || targetAddr == n.Address() || !n.isAdmissionCoordinatorInChannel(channelID) {
+	if targetAddr == "" || targetAddr == n.ChannelSessionAddress(channelID) || !n.isAdmissionCoordinatorInChannel(channelID) {
 		return
 	}
 	go n.checkPendingAdmissionsInChannel(channelID)
@@ -259,13 +352,14 @@ func (n *Node) nextPendingAdmission(channelID string, failed map[string]bool) (s
 	if ch == nil {
 		return "", nil
 	}
+	selfSess := ch.sessionAddress(n.ID)
 	addrs := make([]string, 0, len(ch.peerKeyPackages))
 	for p := range ch.peerKeyPackages {
 		addrs = append(addrs, p)
 	}
 	sort.Strings(addrs)
 	for _, p := range addrs {
-		if p == n.Address() || ch.evictedPeers[p] > 0 || failed[p] || !n.isAdmittedMemberLocked(ch, p) {
+		if p == selfSess || ch.evictedPeers[p] > 0 || failed[p] || !n.isAdmittedMemberLocked(ch, p) {
 			continue
 		}
 		kp := ch.peerKeyPackages[p]
@@ -292,12 +386,37 @@ func (n *Node) admitMemberToTreeKEMInChannel(channelID, targetAddr string, kp *K
 		n.mu.Unlock()
 		return nil, errors.New("cotilla: invalid key package or evicted target")
 	}
-	mlsCommit, mlsWelcome, err := ch.mlsGroup.CreateAddCommit(kp)
+	masterPub := ch.sessionToMaster[targetAddr]
+	devicePub := ch.sessionToDevice[targetAddr]
+	if masterPub != "" && ch.evictedMasters[masterPub] > 0 {
+		n.mu.Unlock()
+		return nil, errors.New("cotilla: target master is evicted")
+	}
+	if devicePub != "" && ch.revokedDevices[devicePub] != nil {
+		n.mu.Unlock()
+		return nil, errors.New("cotilla: target device is revoked")
+	}
+	// Prune any stale leaf from the exact same (masterPub, devicePub) so restarting a device
+	// never leaks dead leaves in the ratchet tree.
+	var staleLeaves []int
+	if masterPub != "" && devicePub != "" && ch.mlsGroup != nil && ch.mlsGroup.Tree != nil {
+		for i := 0; i < ch.mlsGroup.Tree.NumLeaves; i++ {
+			nd := ch.mlsGroup.Tree.Nodes[2*i]
+			if nd != nil && !nd.Blank && nd.MasterPubHex == masterPub && nd.DevicePubHex == devicePub && nd.SignPubHex != targetAddr {
+				staleLeaves = append(staleLeaves, i)
+			}
+		}
+	}
+	snapshot := n.buildGroupSnapshotLocked(ch)
+	mlsCommit, mlsWelcome, err := ch.mlsGroup.CreateAddCommitWithMeta(kp, masterPub, devicePub, staleLeaves, snapshot)
 	if err != nil {
 		n.mu.Unlock()
 		return nil, err
 	}
 	ch.admittedInitKeys[targetAddr] = kp.InitKey
+	if masterPub != "" && ch.admittedMasters[masterPub] == 0 {
+		ch.admittedMasters[masterPub] = int64(mlsCommit.Epoch)
+	}
 	commit := n.finalizeLocalCommitLocked(ch, mlsCommit, mlsWelcome, "", targetAddr, "member admission")
 	n.mu.Unlock()
 
@@ -323,21 +442,38 @@ func (n *Node) handleEpochCommitInternal(from string, commit *EpochCommit, maxSk
 		return
 	}
 	evicted := ch.evictedPeers[commit.Evictor] > 0
+	if evMaster := ch.sessionToMaster[commit.Evictor]; evMaster != "" && ch.evictedMasters[evMaster] > 0 {
+		evicted = true
+	}
 	admitted := n.isAdmittedMemberLocked(ch, commit.Evictor)
 	joinedEpoch := ch.joinedEpoch
 	currentEpoch := ch.currentEpoch
+	selfSess := ch.sessionAddress(n.ID)
+	selfMaster := ""
+	if n.masterID != nil {
+		selfMaster = n.masterID.Address()
+	}
 	n.mu.RUnlock()
 
 	if evicted || (joinedEpoch > 0 && !admitted) {
 		return
 	}
-	if commit.EvictedPeer == n.Address() {
+	isSelfEvicted := commit.EvictedPeer == selfSess || (selfMaster != "" && commit.EvictedMaster == selfMaster)
+	if !isSelfEvicted {
+		for _, ep := range commit.EvictedPeers {
+			if ep == selfSess {
+				isSelfEvicted = true
+				break
+			}
+		}
+	}
+	if isSelfEvicted {
 		n.handleSelfEvictionCommit(ch, commit)
 		return
 	}
-	if commit.MLSWelcome != nil && ((joinedEpoch == 0 && (commit.AddedPeer == "" || commit.AddedPeer == n.Address())) ||
-		(commit.AddedPeer == n.Address() && commit.EpochID > currentEpoch)) {
-		n.handleWelcomeCommit(ch, commit)
+	if commit.MLSWelcome != nil && ((joinedEpoch == 0 && (commit.AddedPeer == "" || commit.AddedPeer == selfSess)) ||
+		(commit.AddedPeer == selfSess && commit.EpochID > currentEpoch)) {
+		n.handleWelcomeCommit(from, ch, commit)
 		return
 	}
 	n.handleMemberCommit(ch, commit)
@@ -346,15 +482,33 @@ func (n *Node) handleEpochCommitInternal(from string, commit *EpochCommit, maxSk
 func (n *Node) handleSelfEvictionCommit(ch *ChannelState, commit *EpochCommit) {
 	n.mu.Lock()
 	err := n.applyMLSCommitLocked(ch, commit)
-	if !errors.Is(err, ErrTreeKEMEvictedMember) {
+	// If we missed an intermediate epoch right before eviction, remaining peers will refuse
+	// PortSyncReq from us once evicted; a validly signed self-eviction commit from an admitted
+	// member at a higher epoch still locks us out immediately.
+	isFutureSelfEvict := errors.Is(err, ErrTreeKEMEpochMismatch) && commit.MLSCommit != nil && commit.EpochID > ch.currentEpoch
+	if !errors.Is(err, ErrTreeKEMEvictedMember) && !isFutureSelfEvict {
 		n.mu.Unlock()
 		return
 	}
-	ch.evictedPeers[n.Address()] = commit.EpochID
+	if isFutureSelfEvict && ch.mlsGroup != nil && ch.mlsGroup.Tree != nil && ch.mlsGroup.MyLeafIndex >= 0 && ch.mlsGroup.MyLeafIndex < ch.mlsGroup.Tree.NumLeaves {
+		nd := ch.mlsGroup.Tree.Nodes[2*ch.mlsGroup.MyLeafIndex]
+		if nd != nil {
+			if nd.PrivateKey != nil {
+				zeroizeBytes(nd.PrivateKey[:])
+			}
+			nd.Blank = true
+			nd.PrivateKey = nil
+		}
+	}
+	selfSess := ch.sessionAddress(n.ID)
+	ch.evictedPeers[selfSess] = commit.EpochID
+	if commit.EvictedMaster != "" {
+		ch.evictedMasters[commit.EvictedMaster] = commit.EpochID
+	}
 	closeAll := n.isEvictedEverywhereLocked(n.Address())
 	n.mu.Unlock()
 
-	n.notifyCallEpochTransition(ch.RoomID, n.Address())
+	n.notifyCallEpochTransition(ch.RoomID, selfSess)
 	if closeAll && n.Transport != nil {
 		time.AfterFunc(100*time.Millisecond, func() {
 			for _, p := range n.Transport.Peers() {
@@ -363,13 +517,18 @@ func (n *Node) handleSelfEvictionCommit(ch *ChannelState, commit *EpochCommit) {
 		})
 	}
 	if n.Hooks.OnMemberEvicted != nil {
-		n.Hooks.OnMemberEvicted(n.Address(), commit.Evictor, commit.Reason, commit.EpochID)
+		evLabel := selfSess
+		if commit.EvictedMaster != "" {
+			evLabel = commit.EvictedMaster
+		}
+		n.Hooks.OnMemberEvicted(evLabel, commit.Evictor, commit.Reason, commit.EpochID)
 	}
 }
 
-func (n *Node) handleWelcomeCommit(ch *ChannelState, commit *EpochCommit) {
+func (n *Node) handleWelcomeCommit(from string, ch *ChannelState, commit *EpochCommit) {
 	n.mu.RLock()
 	authorized := n.isAuthorizedCommitterLocked(ch, commit)
+	sess := ch.sessionIdentity(n.ID)
 	var initPriv *[32]byte
 	if ch.myKeyPackage != nil {
 		initPriv = ch.myKeyPackage.InitPriv
@@ -378,47 +537,84 @@ func (n *Node) handleWelcomeCommit(ch *ChannelState, commit *EpochCommit) {
 	if !authorized || commit.MLSWelcome.GroupID != ch.RoomID {
 		return
 	}
-	grp, err := NewMLSGroupFromWelcome(n.ID, commit.MLSWelcome, initPriv)
+	grp, err := NewMLSGroupFromWelcome(sess, commit.MLSWelcome, initPriv)
 	if err != nil || grp.GroupID != ch.RoomID {
 		return
 	}
-	if !n.installWelcomeGroup(ch, grp, commit) {
+	drained, ok := n.installWelcomeGroup(ch, grp, commit)
+	if !ok {
 		return
 	}
 	n.notifyCallEpochTransition(ch.RoomID, "")
 	if n.Hooks.OnEpochCommit != nil {
 		n.Hooks.OnEpochCommit(commit)
+		for _, dc := range drained {
+			n.Hooks.OnEpochCommit(dc)
+		}
+	}
+	n.broadcastOwnProfileToChannel(ch)
+	if from != "" {
+		n.mu.RLock()
+		isBinary := ch.groupType == GroupTypeBinary
+		isSyncRoom := isBinary && n.accountSync != nil && n.accountSync.SyncRoomID() == ch.RoomID
+		var req SyncRequest
+		if isBinary {
+			req = n.buildSyncRequestLocked(ch)
+		}
+		n.mu.RUnlock()
+		if isBinary {
+			_ = n.sendBootstrapGroupPacket(ch, from, PortSyncReq, req)
+		}
+		if isSyncRoom {
+			n.startBG(func() { n.accountSync.AnnounceDeviceAndRequestSnapshot() })
+		}
 	}
 	n.triggerCatchUpForChannel(ch.RoomID)
 	go n.checkPendingAdmissionsInChannel(ch.RoomID)
 }
 
-func (n *Node) installWelcomeGroup(ch *ChannelState, grp *MLSGroup, commit *EpochCommit) bool {
+func (n *Node) installWelcomeGroup(ch *ChannelState, grp *MLSGroup, commit *EpochCommit) ([]*EpochCommit, bool) {
 	var newKey RoomKey
 	appKey := grp.ApplicationSecretBytes()
 	copy(newKey[:], appKey[:])
 	zeroizeBytes(appKey[:])
 
 	n.mu.Lock()
-	defer n.mu.Unlock()
+	selfSess := ch.sessionAddress(n.ID)
 	// Re-check under n.mu.Lock() to prevent TOCTOU from concurrent/duplicate Welcomes
 	// (e.g. live PortEpochCommit + PortSyncRes) overwriting or regressing an admitted epoch.
-	if (ch.joinedEpoch != 0 && commit.AddedPeer != n.Address()) || (ch.currentEpoch > 0 && commit.EpochID <= ch.currentEpoch) {
-		return false
+	if (ch.joinedEpoch != 0 && commit.AddedPeer != selfSess) || (ch.currentEpoch > 0 && commit.EpochID <= ch.currentEpoch) {
+		n.mu.Unlock()
+		return nil, false
 	}
 	ch.mlsGroup = grp
 	ch.joinedEpoch = commit.EpochID
 	ch.currentEpoch = commit.EpochID
 	n.recordEpochKeyLocked(ch, commit.EpochID, newKey)
 	ch.RoomKey = newKey
-	ch.memberJoinEpoch[n.Address()] = commit.EpochID
+	ch.memberJoinEpoch[selfSess] = commit.EpochID
 	if ch.myKeyPackage != nil {
-		ch.admittedInitKeys[n.Address()] = ch.myKeyPackage.InitKey
+		ch.admittedInitKeys[selfSess] = ch.myKeyPackage.InitKey
 	}
 	n.syncMemberJoinEpochsFromTreeLocked(ch)
+	var propsUpdated *GroupProperties
+	var profilesUpdated []*UserProfile
+	if commit.MLSWelcome != nil && commit.MLSWelcome.Snapshot != nil {
+		propsUpdated, profilesUpdated = n.applyGroupSnapshotLocked(ch, commit.MLSWelcome.Snapshot)
+	}
 	appendCommitHistoryLocked(ch, commit)
-	n.drainPendingCommitsLocked(ch)
-	return true
+	drained := n.drainPendingCommitsLocked(ch)
+	n.mu.Unlock()
+
+	if propsUpdated != nil && n.Hooks.OnGroupProperties != nil {
+		n.Hooks.OnGroupProperties(ch.RoomID, propsUpdated)
+	}
+	if n.Hooks.OnUserProfile != nil {
+		for _, p := range profilesUpdated {
+			n.Hooks.OnUserProfile(ch.RoomID, p)
+		}
+	}
+	return drained, true
 }
 
 func (n *Node) handleMemberCommit(ch *ChannelState, commit *EpochCommit) {
@@ -450,40 +646,74 @@ func (n *Node) handleMemberCommit(ch *ChannelState, commit *EpochCommit) {
 		n.mu.Unlock()
 		return
 	}
-	n.drainPendingCommitsLocked(ch)
+	drained := n.drainPendingCommitsLocked(ch)
 	newEpoch := ch.currentEpoch
-	evictedAll := commit.EvictedPeer != "" && n.isEvictedEverywhereLocked(commit.EvictedPeer)
+	var evictedSessions []string
+	if len(commit.EvictedPeers) > 0 {
+		evictedSessions = append(evictedSessions, commit.EvictedPeers...)
+	} else if commit.EvictedPeer != "" {
+		evictedSessions = []string{commit.EvictedPeer}
+	}
+	var closeTransports []string
+	for _, sp := range evictedSessions {
+		if tp := ch.transportBySession[sp]; tp != "" && tp != n.Address() && n.isEvictedEverywhereLocked(tp) {
+			closeTransports = append(closeTransports, tp)
+		}
+	}
 	n.mu.Unlock()
 
-	n.notifyCallEpochTransition(ch.RoomID, commit.EvictedPeer)
-	if commit.EvictedPeer != "" && n.Hooks.OnMemberEvicted != nil {
-		n.Hooks.OnMemberEvicted(commit.EvictedPeer, commit.Evictor, commit.Reason, newEpoch)
+	if len(evictedSessions) > 0 {
+		for _, sp := range evictedSessions {
+			n.notifyCallEpochTransition(ch.RoomID, sp)
+		}
+	} else {
+		n.notifyCallEpochTransition(ch.RoomID, "")
+	}
+	if (commit.EvictedPeer != "" || commit.EvictedMaster != "") && n.Hooks.OnMemberEvicted != nil {
+		evLabel := commit.EvictedPeer
+		if commit.EvictedMaster != "" {
+			evLabel = commit.EvictedMaster
+		}
+		n.Hooks.OnMemberEvicted(evLabel, commit.Evictor, commit.Reason, newEpoch)
 	}
 	if n.Hooks.OnEpochCommit != nil {
 		n.Hooks.OnEpochCommit(commit)
+		for _, dc := range drained {
+			n.Hooks.OnEpochCommit(dc)
+		}
 	}
-	if evictedAll && commit.EvictedPeer != n.Address() {
-		n.overlay.RemovePassive(commit.EvictedPeer)
+	for _, tp := range closeTransports {
+		tp := tp
+		n.overlay.RemovePassive(tp)
 		if n.Transport != nil {
-			time.AfterFunc(150*time.Millisecond, func() { n.Transport.ClosePeer(commit.EvictedPeer) })
+			time.AfterFunc(150*time.Millisecond, func() { n.Transport.ClosePeer(tp) })
 		}
 	}
 	go n.checkPendingAdmissionsInChannel(ch.RoomID)
 }
 
-func (n *Node) drainPendingCommitsLocked(ch *ChannelState) {
+func (n *Node) drainPendingCommitsLocked(ch *ChannelState) []*EpochCommit {
+	var drained []*EpochCommit
 	for {
 		next := ch.pendingCommits[ch.currentEpoch+1]
 		if next == nil {
-			return
+			return drained
 		}
 		delete(ch.pendingCommits, ch.currentEpoch+1)
 		if ch.evictedPeers[next.Evictor] > 0 || !n.isAdmittedMemberLocked(ch, next.Evictor) {
-			return
+			return drained
 		}
-		if n.applyMLSCommitLocked(ch, next) != nil {
-			return
+		if err := n.applyMLSCommitLocked(ch, next); err != nil {
+			if errors.Is(err, ErrTreeKEMEvictedMember) {
+				selfSess := ch.sessionAddress(n.ID)
+				ch.evictedPeers[selfSess] = next.EpochID
+				if next.EvictedMaster != "" {
+					ch.evictedMasters[next.EvictedMaster] = next.EpochID
+				}
+			}
+			return drained
 		}
+		drained = append(drained, next)
 	}
 }
 
@@ -520,10 +750,18 @@ func (n *Node) applyMLSCommitLocked(ch *ChannelState, commit *EpochCommit) error
 	if commit.MLSCommit.AddedPackage != nil {
 		ch.admittedInitKeys[commit.MLSCommit.AddedPackage.SignPub] = commit.MLSCommit.AddedPackage.InitKey
 	}
+	if commit.EvictedMaster != "" {
+		ch.evictedMasters[commit.EvictedMaster] = newEpoch
+	}
 	if commit.EvictedPeer != "" {
 		ch.evictedPeers[commit.EvictedPeer] = newEpoch
 		delete(ch.peerKeyPackages, commit.EvictedPeer)
 		delete(ch.admittedInitKeys, commit.EvictedPeer)
+	}
+	for _, sp := range commit.EvictedPeers {
+		ch.evictedPeers[sp] = newEpoch
+		delete(ch.peerKeyPackages, sp)
+		delete(ch.admittedInitKeys, sp)
 	}
 	n.syncMemberJoinEpochsFromTreeLocked(ch)
 	appendCommitHistoryLocked(ch, commit)

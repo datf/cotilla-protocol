@@ -112,8 +112,15 @@ type ChannelState struct {
 	RoomKey      RoomKey
 	BootstrapKey RoomKey // Initial PSK / K0 bootstrap key
 
-	RingBuffer *RingBuffer
-	ledger     *messageLedger
+	// Per-room ephemeral session identity (decoupled from Node.ID overlay key)
+	sessionID  *Identity
+	groupType  GroupType
+	groupProps *GroupProperties
+
+	RingBuffer   *RingBuffer
+	ledger       *messageLedger
+	binaryFrames []*BinaryMessageFrame
+	seenBinary   map[string]struct{}
 
 	// Epoch Ratchet, Dynamic Membership & TreeKEM (RFC 9420)
 	currentEpoch     int64
@@ -131,6 +138,17 @@ type ChannelState struct {
 	myKeyPackage     *KeyPackage
 	peerKeyPackages  map[string]*KeyPackage
 	admittedInitKeys map[string][32]byte
+
+	// Multi-device Master-Key & Session-to-Transport mappings (decrypted channel scope only)
+	admittedMasters    map[string]int64
+	evictedMasters     map[string]int64
+	inviterMasters     map[string]string
+	revokedDevices     map[string]*DeviceRevocation
+	sessionToMaster    map[string]string
+	sessionToDevice    map[string]string
+	transportBySession map[string]string
+	sessionByTransport map[string]string
+	profiles           map[string]*UserProfile
 
 	// Attachments
 	localAttachments     map[string][][]byte
@@ -164,15 +182,21 @@ type ChannelState struct {
 	appManifests     map[string]*AppManifest
 }
 
-func newChannelState(roomID string, roomKey RoomKey, kind ChannelKind, myKp *KeyPackage, cfg Config) *ChannelState {
+func newChannelState(roomID string, roomKey RoomKey, kind ChannelKind, sessionID *Identity, myKp *KeyPackage, groupType GroupType, cfg Config) *ChannelState {
+	if groupType == "" {
+		groupType = GroupTypeText
+	}
 	return &ChannelState{
 		RoomID:               roomID,
 		ChannelHash:          ComputeChannelHash(roomID, roomKey),
 		Kind:                 kind,
 		RoomKey:              roomKey,
 		BootstrapKey:         roomKey,
+		sessionID:            sessionID,
+		groupType:            groupType,
 		RingBuffer:           NewRingBuffer(cfg.RingBufferCapacity, cfg.MessageTTL),
 		ledger:               newMessageLedger(),
+		seenBinary:           make(map[string]struct{}),
 		memberJoinEpoch:      make(map[string]int64),
 		commitHistory:        make([]*EpochCommit, 0),
 		pendingCommits:       make(map[int64]*EpochCommit),
@@ -183,6 +207,15 @@ func newChannelState(roomID string, roomKey RoomKey, kind ChannelKind, myKp *Key
 		myKeyPackage:         myKp,
 		peerKeyPackages:      make(map[string]*KeyPackage),
 		admittedInitKeys:     make(map[string][32]byte),
+		admittedMasters:      make(map[string]int64),
+		evictedMasters:       make(map[string]int64),
+		inviterMasters:       make(map[string]string),
+		revokedDevices:       make(map[string]*DeviceRevocation),
+		sessionToMaster:      make(map[string]string),
+		sessionToDevice:      make(map[string]string),
+		transportBySession:   make(map[string]string),
+		sessionByTransport:   make(map[string]string),
+		profiles:             make(map[string]*UserProfile),
 		localAttachments:     make(map[string][][]byte),
 		assemblers:           make(map[string]*AttachmentAssembler),
 		knownOffers:          make(map[string]*AttachmentMeta),
@@ -195,6 +228,20 @@ func newChannelState(roomID string, roomKey RoomKey, kind ChannelKind, myKp *Key
 		syncBatchSize:        1,
 		appManifests:         make(map[string]*AppManifest),
 	}
+}
+
+func (ch *ChannelState) sessionIdentity(fallback *Identity) *Identity {
+	if ch != nil && ch.sessionID != nil {
+		return ch.sessionID
+	}
+	return fallback
+}
+
+func (ch *ChannelState) sessionAddress(fallback *Identity) string {
+	if id := ch.sessionIdentity(fallback); id != nil {
+		return id.Address()
+	}
+	return ""
 }
 
 func (ch *ChannelState) decryptGroupPacket(p *Packet) (*SealedData, error) {

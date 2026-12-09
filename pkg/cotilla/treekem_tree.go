@@ -38,6 +38,8 @@ type TreeKEMNode struct {
 	PrivateKey     *[32]byte `json:"-"` // held only if local peer knows this node's private key
 	Identity       *Identity `json:"-"` // held for local or peer leaf credential
 	SignPubHex     string    `json:"sign_pub_hex,omitempty"`
+	MasterPubHex   string    `json:"master_pub_hex,omitempty"`
+	DevicePubHex   string    `json:"device_pub_hex,omitempty"`
 	JoinedEpoch    uint64    `json:"joined_epoch,omitempty"`
 	UnmergedLeaves []int     `json:"unmerged_leaves,omitempty"` // RFC 9420 §7.2: leaves added under non-blank node lacking its private key
 	Parent         int       `json:"parent"`
@@ -52,6 +54,8 @@ type ExportedNode struct {
 	Blank          bool     `json:"blank"`
 	PublicKey      [32]byte `json:"public_key"`
 	SignPubHex     string   `json:"sign_pub_hex,omitempty"`
+	MasterPubHex   string   `json:"master_pub_hex,omitempty"`
+	DevicePubHex   string   `json:"device_pub_hex,omitempty"`
 	JoinedEpoch    uint64   `json:"joined_epoch,omitempty"`
 	UnmergedLeaves []int    `json:"unmerged_leaves,omitempty"`
 	Parent         int      `json:"parent"`
@@ -148,7 +152,8 @@ type MLSCommit struct {
 	GroupID         string         `json:"group_id,omitempty"`
 	CommitterLeaf   int            `json:"committer_leaf"`
 	Epoch           uint64         `json:"epoch"`
-	RemovedLeaf     int            `json:"removed_leaf"` // -1 if no removal
+	RemovedLeaf     int            `json:"removed_leaf"`             // -1 if no removal
+	RemovedLeaves   []int          `json:"removed_leaves,omitempty"` // Multiple leaves removed atomically (e.g. Master eviction)
 	AddedPackage    *KeyPackage    `json:"added_package,omitempty"`
 	Path            *DirectPath    `json:"path"`
 	TreeNodes       []ExportedNode `json:"tree_nodes,omitempty"`
@@ -158,20 +163,20 @@ type MLSCommit struct {
 
 // MLSWelcome transports the initial group state and encrypted epoch secret to newcomers.
 type MLSWelcome struct {
-	GroupID                 string         `json:"group_id"`
-	Epoch                   uint64         `json:"epoch"`
-	SignerLeaf              int            `json:"signer_leaf"`
-	TreeNodes               []ExportedNode `json:"tree_nodes"`
-	EncryptedGroupSecret    HPKECipher     `json:"encrypted_group_secret"`
-	TreeHash                [32]byte       `json:"tree_hash"`
-	ConfirmedTranscriptHash [32]byte       `json:"confirmed_transcript_hash"`
-	ConfirmationTag         [32]byte       `json:"confirmation_tag"`
-	Signature               []byte         `json:"signature,omitempty"`
+	GroupID                 string                   `json:"group_id"`
+	Epoch                   uint64                   `json:"epoch"`
+	SignerLeaf              int                      `json:"signer_leaf"`
+	TreeNodes               []ExportedNode           `json:"tree_nodes"`
+	EncryptedGroupSecret    HPKECipher               `json:"encrypted_group_secret"`
+	TreeHash                [32]byte                 `json:"tree_hash"`
+	ConfirmedTranscriptHash [32]byte                 `json:"confirmed_transcript_hash"`
+	ConfirmationTag         [32]byte                 `json:"confirmation_tag"`
+	Snapshot                *GroupMembershipSnapshot `json:"snapshot,omitempty"`
+	Signature               []byte                   `json:"signature,omitempty"`
 }
 
 func (w *MLSWelcome) CanonicalBytes() []byte {
-	return EncodeCanonical(
-		"MLS 1.0 Welcome",
+	fields := []string{
 		w.GroupID,
 		strconv.FormatUint(w.Epoch, 10),
 		strconv.Itoa(w.SignerLeaf),
@@ -180,7 +185,11 @@ func (w *MLSWelcome) CanonicalBytes() []byte {
 		hex.EncodeToString(w.TreeHash[:]),
 		hex.EncodeToString(w.ConfirmedTranscriptHash[:]),
 		hex.EncodeToString(w.ConfirmationTag[:]),
-	)
+	}
+	if w.Snapshot != nil {
+		fields = append(fields, computeSnapshotDigest(w.Snapshot))
+	}
+	return EncodeCanonical("MLS 1.0 Welcome", fields...)
 }
 
 // RatchetTree represents an MLS Left-Balanced Binary Tree (RFC 9420 Section 7).
@@ -435,6 +444,8 @@ func (t *RatchetTree) resize(newLeaves int) {
 			newTree.Nodes[i].PrivateKey = oldNode.PrivateKey
 			newTree.Nodes[i].Identity = oldNode.Identity
 			newTree.Nodes[i].SignPubHex = oldNode.SignPubHex
+			newTree.Nodes[i].MasterPubHex = oldNode.MasterPubHex
+			newTree.Nodes[i].DevicePubHex = oldNode.DevicePubHex
 			newTree.Nodes[i].JoinedEpoch = oldNode.JoinedEpoch
 			if len(oldNode.UnmergedLeaves) > 0 {
 				newTree.Nodes[i].UnmergedLeaves = append([]int(nil), oldNode.UnmergedLeaves...)
@@ -460,6 +471,8 @@ func (g *MLSGroup) exportTreeNodes() []ExportedNode {
 			Blank:          n.Blank,
 			PublicKey:      n.PublicKey,
 			SignPubHex:     n.SignPubHex,
+			MasterPubHex:   n.MasterPubHex,
+			DevicePubHex:   n.DevicePubHex,
 			JoinedEpoch:    n.JoinedEpoch,
 			UnmergedLeaves: unmerged,
 			Parent:         n.Parent,

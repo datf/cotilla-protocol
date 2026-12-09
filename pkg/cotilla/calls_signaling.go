@@ -16,24 +16,24 @@ func (n *Node) SendCallSignal(scopeID, target, kind, payload string) error {
 	if target == "" || target == n.Address() {
 		return errors.New("cotilla: invalid call signal target")
 	}
-	isDM, epoch, callID, encPubHex, err := n.validateOutboundCallSignal(scopeID, target, kind)
+	isDM, epoch, callID, routeTarget, encPubHex, senderFrom, senderSessID, err := n.validateOutboundCallSignal(scopeID, target, kind)
 	if err != nil {
 		return err
 	}
-	frame, err := n.buildCallSignalFrame(scopeID, target, kind, payload, callID, encPubHex, epoch, isDM)
+	frame, err := n.buildCallSignalFrame(scopeID, routeTarget, kind, payload, callID, encPubHex, senderFrom, senderSessID, epoch, isDM)
 	if err != nil {
 		return err
 	}
-	return n.sendUnicastPacket(target, encPubHex, PortCallSig, frame)
+	return n.sendUnicastPacket(routeTarget, encPubHex, PortCallSig, frame)
 }
 
-func (n *Node) validateOutboundCallSignal(scopeID, target, kind string) (bool, int64, string, string, error) {
+func (n *Node) validateOutboundCallSignal(scopeID, target, kind string) (bool, int64, string, string, string, string, *Identity, error) {
 	n.mu.RLock()
 	defer n.mu.RUnlock()
 
 	sess := n.activeCalls[scopeID]
 	if (sess == nil || !sess.Joined) && kind != "bye" {
-		return false, 0, "", "", fmt.Errorf("cotilla: local node not joined to call in %s", scopeID)
+		return false, 0, "", "", "", "", nil, fmt.Errorf("cotilla: local node not joined to call in %s", scopeID)
 	}
 	var isDM bool
 	var epoch int64
@@ -44,33 +44,57 @@ func (n *Node) validateOutboundCallSignal(scopeID, target, kind string) (bool, i
 		isDM = true
 	}
 
-	encPub := n.overlay.EncKey(target)
-	if encPub == "" && sess != nil && sess.Peers[target] != nil {
-		encPub = sess.Peers[target].SenderEncPub
-	}
 	if isDM {
-		if dm := n.dmScopes[scopeID]; dm == nil || dm.PeerAddr != target {
-			return false, 0, "", "", errors.New("cotilla: call signal target is not the DM partner")
+		encPub := n.overlay.EncKey(target)
+		if encPub == "" && sess != nil && sess.Peers[target] != nil {
+			encPub = sess.Peers[target].SenderEncPub
 		}
-		return true, epoch, callID, encPub, nil
+		if dm := n.dmScopes[scopeID]; dm == nil || !n.isAuthorizedDMPeerLocked(dm, target) {
+			return false, 0, "", "", "", "", nil, errors.New("cotilla: call signal target is not the DM partner")
+		}
+		return true, epoch, callID, target, encPub, n.Address(), n.ID, nil
 	}
 	ch := n.channelLocked(scopeID)
-	if ch == nil || ch.evictedPeers[n.Address()] > 0 || ch.evictedPeers[target] > 0 {
-		return false, 0, "", "", errors.New("cotilla: unauthorized or evicted call signal participant")
+	if ch == nil || n.isSelfEvictedLocked(ch) {
+		return false, 0, "", "", "", "", nil, errors.New("cotilla: unauthorized or evicted call signal participant")
 	}
-	if ch.mlsGroup != nil && ch.mlsGroup.FindLeafByAddress(target) < 0 {
-		return false, 0, "", "", fmt.Errorf("cotilla: target %s not in MLS group %s", target, scopeID)
+	targetSess := n.resolveSessionAddrLocked(ch, target)
+	if ch.evictedPeers[targetSess] > 0 || ch.evictedPeers[target] > 0 {
+		return false, 0, "", "", "", "", nil, errors.New("cotilla: unauthorized or evicted call signal participant")
 	}
-	return false, ch.currentEpoch, callID, encPub, nil
+	if ch.mlsGroup != nil && ch.mlsGroup.FindLeafByAddress(targetSess) < 0 {
+		return false, 0, "", "", "", "", nil, fmt.Errorf("cotilla: target %s not in MLS group %s", target, scopeID)
+	}
+	routeTarget := ch.transportBySession[targetSess]
+	if routeTarget == "" {
+		routeTarget = target
+	}
+	encPub := n.overlay.EncKey(routeTarget)
+	if encPub == "" {
+		encPub = n.overlay.EncKey(targetSess)
+	}
+	if encPub == "" && sess != nil && sess.Peers[targetSess] != nil {
+		encPub = sess.Peers[targetSess].SenderEncPub
+	}
+	sessID := ch.sessionIdentity(n.ID)
+	return false, ch.currentEpoch, callID, routeTarget, encPub, sessID.Address(), sessID, nil
 }
 
-func (n *Node) buildCallSignalFrame(scopeID, target, kind, payload, callID, encPubHex string, epoch int64, isDM bool) (*CallSignalFrame, error) {
+func canonicalCallSignalBind(scopeID, transportSender, target, callID string, epoch int64) []byte {
+	return EncodeCanonical("cotilla-callsig-bind-v1", scopeID, transportSender, target, callID, fmt.Sprintf("%d", epoch))
+}
+
+func (n *Node) buildCallSignalFrame(scopeID, target, kind, payload, callID, encPubHex, senderFrom string, senderSessID *Identity, epoch int64, isDM bool) (*CallSignalFrame, error) {
 	targetEnc, err := ParseEncPub(encPubHex)
 	if err != nil {
 		return nil, fmt.Errorf("cotilla: missing or invalid X25519 key for %s: %w", target, err)
 	}
+	fromSig := ""
+	if !isDM && senderSessID != nil {
+		fromSig = hex.EncodeToString(senderSessID.Sign(canonicalCallSignalBind(scopeID, n.Address(), target, callID, epoch)))
+	}
 	innerBytes, err := json.Marshal(CallSignalPayload{
-		ScopeID: scopeID, IsDM: isDM, CallID: callID, Epoch: epoch, Kind: kind, Payload: payload, From: n.Address(),
+		ScopeID: scopeID, IsDM: isDM, CallID: callID, Epoch: epoch, Kind: kind, Payload: payload, From: senderFrom, FromSig: fromSig,
 	})
 	if err != nil {
 		return nil, err
@@ -116,7 +140,7 @@ func (n *Node) resolveCallControlDecryptKey(cf *CallControlFrame) (RoomKey, int,
 	defer n.mu.RUnlock()
 	if cf.IsDM {
 		dm := n.dmScopes[cf.ScopeID]
-		if dm == nil || dm.PeerAddr != cf.AuthorPub {
+		if dm == nil || !n.isAuthorizedDMPeerLocked(dm, cf.AuthorPub) {
 			return RoomKey{}, -1, false
 		}
 		return dm.RoomKey, -1, true
@@ -192,7 +216,15 @@ func (n *Node) applyCallPresence(from string, cf *CallControlFrame, payload *Cal
 		n.Hooks.OnCallPeerClosed(cf.ScopeID, cf.AuthorPub)
 	}
 	if replyCF != nil {
-		n.dispatchCallControl(replyCF, replyCh, cf.IsDM, []string{cf.AuthorPub})
+		target := cf.AuthorPub
+		if !cf.IsDM && replyCh != nil {
+			n.mu.RLock()
+			if tp := replyCh.transportBySession[cf.AuthorPub]; tp != "" {
+				target = tp
+			}
+			n.mu.RUnlock()
+		}
+		n.dispatchCallControl(replyCF, replyCh, cf.IsDM, []string{target})
 	}
 	if sessJoined && n.Hooks.OnCallPresence != nil {
 		n.Hooks.OnCallPresence(cf.ScopeID, cf.IsDM, cf.AuthorPub, payload)
@@ -274,14 +306,16 @@ func (n *Node) decryptCallSignal(frame *CallSignalFrame) (*CallSignalPayload, er
 		return nil, err
 	}
 	var sig CallSignalPayload
-	if err := json.Unmarshal(pt, &sig); err != nil || sig.ScopeID == "" || (sig.From != "" && sig.From != frame.From) {
+	if err := json.Unmarshal(pt, &sig); err != nil || sig.ScopeID == "" {
 		return nil, errors.New("cotilla: invalid call signal payload")
 	}
-	sig.From = frame.From
+	if sig.From == "" {
+		sig.From = frame.From
+	}
 	return &sig, nil
 }
 
-func (n *Node) isAuthorizedCallSignal(sender string, sig *CallSignalPayload) bool {
+func (n *Node) isAuthorizedCallSignal(transportSender string, sig *CallSignalPayload) bool {
 	n.mu.RLock()
 	defer n.mu.RUnlock()
 	sess := n.activeCalls[sig.ScopeID]
@@ -290,16 +324,28 @@ func (n *Node) isAuthorizedCallSignal(sender string, sig *CallSignalPayload) boo
 	}
 	if sig.IsDM {
 		dm := n.dmScopes[sig.ScopeID]
-		return dm != nil && dm.PeerAddr == sender
+		return dm != nil && n.isAuthorizedDMPeerLocked(dm, transportSender) && sig.From == transportSender
 	}
 	ch := n.channelLocked(sig.ScopeID)
-	if ch == nil || ch.evictedPeers[n.Address()] > 0 || ch.evictedPeers[sender] > 0 {
+	if ch == nil || n.isSelfEvictedLocked(ch) {
 		return false
 	}
-	if !n.isAdmittedMemberLocked(ch, sender) || sig.Epoch != ch.currentEpoch {
+	senderSess := sig.From
+	if mapped := ch.sessionByTransport[transportSender]; mapped != "" {
+		if senderSess != mapped {
+			return false
+		}
+	} else if ch.transportBySession[senderSess] != "" {
+		return false
+	} else if transportSender != senderSess {
+		if sig.FromSig == "" || !Verify(senderSess, canonicalCallSignalBind(sig.ScopeID, transportSender, n.Address(), sig.CallID, sig.Epoch), sig.FromSig) {
+			return false
+		}
+	}
+	if ch.evictedPeers[senderSess] > 0 || !n.isAdmittedMemberLocked(ch, senderSess) || sig.Epoch != ch.currentEpoch {
 		return false
 	}
-	return ch.mlsGroup == nil || ch.mlsGroup.FindLeafByAddress(sender) >= 0
+	return ch.mlsGroup == nil || ch.mlsGroup.FindLeafByAddress(senderSess) >= 0
 }
 
 func (n *Node) syncCallPresenceToPeer(target string) {
@@ -336,7 +382,8 @@ func (n *Node) notifyCallEpochTransition(scopeID, evictedPeer string) {
 	if scopeID == "" {
 		return
 	}
-	if evictedPeer == n.Address() {
+	selfSess := n.ChannelSessionAddress(scopeID)
+	if evictedPeer == n.Address() || (evictedPeer != "" && evictedPeer == selfSess) {
 		_ = n.LeaveCall(scopeID)
 		n.mu.Lock()
 		delete(n.callRoster, scopeID)

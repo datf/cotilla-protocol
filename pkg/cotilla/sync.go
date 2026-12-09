@@ -170,6 +170,7 @@ func (n *Node) buildSyncRequestLocked(ch *ChannelState) SyncRequest {
 	copy(known, ch.seenOrder[start:])
 	return SyncRequest{
 		RoomID:        ch.RoomID,
+		SessionPub:    ch.sessionAddress(n.ID),
 		LastSeenMsgID: ch.lastSeenMsgID,
 		KnownIDs:      known,
 		CurrentEpoch:  ch.currentEpoch,
@@ -227,11 +228,19 @@ func (n *Node) handleSyncReq(from string, req *SyncRequest) {
 	}
 	n.mu.RLock()
 	ch := n.channelLocked(req.RoomID)
-	if ch == nil || ch.evictedPeers[from] > 0 || !n.isAdmittedMemberLocked(ch, from) {
+	if ch == nil {
 		n.mu.RUnlock()
 		return
 	}
-	res := n.buildSyncResponseLocked(ch, from, req)
+	peerSess := req.SessionPub
+	if peerSess == "" {
+		peerSess = n.resolveSessionAddrLocked(ch, from)
+	}
+	if ch.evictedPeers[from] > 0 || ch.evictedPeers[peerSess] > 0 || !n.isAdmittedMemberLocked(ch, peerSess) {
+		n.mu.RUnlock()
+		return
+	}
+	res := n.buildSyncResponseLocked(ch, peerSess, req)
 	n.mu.RUnlock()
 
 	if len(res.Commits) > 1 {
@@ -241,32 +250,52 @@ func (n *Node) handleSyncReq(from string, req *SyncRequest) {
 				Commits: []*EpochCommit{c},
 			})
 		}
-		if len(res.Envelopes) > 0 || len(res.Offers) > 0 {
+		if len(res.Envelopes) > 0 || len(res.BinaryFrames) > 0 || len(res.Offers) > 0 || res.Snapshot != nil {
 			_ = n.sendBootstrapGroupPacket(ch, from, PortSyncRes, SyncResponse{
-				RoomID:    ch.RoomID,
-				Envelopes: res.Envelopes,
-				Offers:    res.Offers,
+				RoomID:       ch.RoomID,
+				Envelopes:    res.Envelopes,
+				BinaryFrames: res.BinaryFrames,
+				Offers:       res.Offers,
+				Snapshot:     res.Snapshot,
 			})
 		}
 		return
 	}
-	if len(res.Envelopes) > 0 || len(res.Offers) > 0 || len(res.Commits) > 0 {
+	if len(res.Envelopes) > 0 || len(res.BinaryFrames) > 0 || len(res.Offers) > 0 || len(res.Commits) > 0 || res.Snapshot != nil {
 		_ = n.sendBootstrapGroupPacket(ch, from, PortSyncRes, res)
 	}
 }
 
 func (n *Node) buildSyncResponseLocked(ch *ChannelState, peer string, req *SyncRequest) SyncResponse {
+	peer = n.resolveSessionAddrLocked(ch, peer)
 	minEpoch := ch.memberJoinEpoch[peer]
 	var maxEpoch int64
 	if evEp := ch.evictedPeers[peer]; evEp > 0 {
 		maxEpoch = evEp - 1
 	}
 	var missing []*Envelope
+	var binaryFrames []*BinaryMessageFrame
 	var offers []*AttachmentMeta
+	var snapshot *GroupMembershipSnapshot
 	// Only return encrypted messages/offers to admitted MLS members with a known join epoch
 	// (or on public/non-MLS channels where minEpoch == 0 and currentEpoch == 0).
 	if ch.Kind != ChannelPrivate || ch.currentEpoch == 0 || minEpoch > 0 {
-		missing = ch.RingBuffer.GetMissingForEpochRange("", req.KnownIDs, minEpoch, maxEpoch)
+		if ch.groupType == GroupTypeBinary {
+			for _, bf := range ch.binaryFrames {
+				if bf == nil {
+					continue
+				}
+				if minEpoch > 0 && bf.EpochID > 0 && bf.EpochID < minEpoch {
+					continue
+				}
+				if maxEpoch > 0 && bf.EpochID > maxEpoch {
+					continue
+				}
+				binaryFrames = append(binaryFrames, bf)
+			}
+		} else {
+			missing = ch.RingBuffer.GetMissingForEpochRange("", req.KnownIDs, minEpoch, maxEpoch)
+		}
 		for _, meta := range ch.knownOffers {
 			if minEpoch > 0 && meta.EpochID > 0 && meta.EpochID < minEpoch {
 				continue
@@ -276,6 +305,9 @@ func (n *Node) buildSyncResponseLocked(ch *ChannelState, peer string, req *SyncR
 			}
 			offers = append(offers, meta)
 		}
+		if req.CurrentEpoch == 0 || req.CurrentEpoch < ch.currentEpoch {
+			snapshot = n.buildGroupSnapshotLocked(ch)
+		}
 	}
 	var commits []*EpochCommit
 	for _, c := range ch.commitHistory {
@@ -284,10 +316,12 @@ func (n *Node) buildSyncResponseLocked(ch *ChannelState, peer string, req *SyncR
 		}
 	}
 	return SyncResponse{
-		RoomID:    ch.RoomID,
-		Envelopes: missing,
-		Offers:    offers,
-		Commits:   commits,
+		RoomID:       ch.RoomID,
+		Envelopes:    missing,
+		BinaryFrames: binaryFrames,
+		Offers:       offers,
+		Commits:      commits,
+		Snapshot:     snapshot,
 	}
 }
 
@@ -312,8 +346,24 @@ func (n *Node) handleSyncRes(from string, res *SyncResponse) {
 	for _, c := range res.Commits {
 		n.handleEpochCommitInternal(from, c, n.Cfg.MessageTTL)
 	}
+	if res.Snapshot != nil {
+		n.mu.Lock()
+		propsUpdated, profilesUpdated := n.applyGroupSnapshotLocked(ch, res.Snapshot)
+		n.mu.Unlock()
+		if propsUpdated != nil && n.Hooks.OnGroupProperties != nil {
+			n.Hooks.OnGroupProperties(ch.RoomID, propsUpdated)
+		}
+		if n.Hooks.OnUserProfile != nil {
+			for _, p := range profilesUpdated {
+				n.Hooks.OnUserProfile(ch.RoomID, p)
+			}
+		}
+	}
 	for _, env := range res.Envelopes {
 		n.processEnvelope(env, n.Cfg.MessageTTL, true)
+	}
+	for _, bf := range res.BinaryFrames {
+		n.handleBinaryMsg(ch, bf, n.Cfg.MessageTTL)
 	}
 	for _, meta := range res.Offers {
 		n.handleAttachMeta(from, meta)

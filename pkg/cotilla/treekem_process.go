@@ -61,14 +61,23 @@ func (g *MLSGroup) ProcessCommit(commit *MLSCommit) error {
 		return fmt.Errorf("treekem: committer ed25519 signature verification failed (committer leaf %d, pub %s)", commit.CommitterLeaf, origCommitterNode.SignPubHex)
 	}
 
-	if commit.RemovedLeaf == g.MyLeafIndex {
-		targetNode := g.Tree.Nodes[2*commit.RemovedLeaf]
+	removedSet := make(map[int]bool)
+	if commit.RemovedLeaf != -1 {
+		removedSet[commit.RemovedLeaf] = true
+	}
+	for _, rl := range commit.RemovedLeaves {
+		removedSet[rl] = true
+	}
+	if removedSet[g.MyLeafIndex] {
+		targetNode := g.Tree.Nodes[2*g.MyLeafIndex]
 		if targetNode.PrivateKey != nil {
 			zeroizeBytes(targetNode.PrivateKey[:])
 		}
 		targetNode.Blank = true
 		targetNode.PublicKey = [32]byte{}
 		targetNode.PrivateKey = nil
+		targetNode.MasterPubHex = ""
+		targetNode.DevicePubHex = ""
 		targetNode.JoinedEpoch = 0
 		return ErrTreeKEMEvictedMember
 	}
@@ -107,7 +116,7 @@ func (g *MLSGroup) ProcessCommit(commit *MLSCommit) error {
 			}
 			node := candidate.Nodes[en.Index]
 			// Existing non-blank leaves cannot silently change SignPubHex unless explicitly removed
-			if node.LeafIndex >= 0 && !node.Blank && node.LeafIndex != commit.RemovedLeaf {
+			if node.LeafIndex >= 0 && !node.Blank && !removedSet[node.LeafIndex] {
 				if en.Blank || en.SignPubHex != node.SignPubHex {
 					return ErrTreeKEMInvalidCommit
 				}
@@ -121,6 +130,8 @@ func (g *MLSGroup) ProcessCommit(commit *MLSCommit) error {
 			node.Blank = en.Blank
 			node.PublicKey = en.PublicKey
 			node.SignPubHex = en.SignPubHex
+			node.MasterPubHex = en.MasterPubHex
+			node.DevicePubHex = en.DevicePubHex
 			node.JoinedEpoch = en.JoinedEpoch
 			if len(en.UnmergedLeaves) > 0 {
 				node.UnmergedLeaves = append([]int(nil), en.UnmergedLeaves...)
@@ -129,17 +140,19 @@ func (g *MLSGroup) ProcessCommit(commit *MLSCommit) error {
 			}
 		}
 	} else {
-		if commit.RemovedLeaf != -1 {
-			if commit.RemovedLeaf < 0 || commit.RemovedLeaf >= candidate.NumLeaves {
+		for rl := range removedSet {
+			if rl < 0 || rl >= candidate.NumLeaves {
 				return ErrTreeKEMLeafNotFound
 			}
-			targetNode := candidate.Nodes[2*commit.RemovedLeaf]
+			targetNode := candidate.Nodes[2*rl]
 			targetNode.Blank = true
 			targetNode.PublicKey = [32]byte{}
 			targetNode.PrivateKey = nil
 			targetNode.SignPubHex = ""
+			targetNode.MasterPubHex = ""
+			targetNode.DevicePubHex = ""
 			targetNode.JoinedEpoch = 0
-			candidate.clearLeafFromUnmerged(commit.RemovedLeaf)
+			candidate.clearLeafFromUnmerged(rl)
 			curr := targetNode.Parent
 			for curr != -1 && curr < len(candidate.Nodes) {
 				candidate.Nodes[curr].Blank = true
@@ -332,6 +345,8 @@ func NewMLSGroupFromWelcome(id *Identity, welcome *MLSWelcome, initPriv ...*[32]
 		node.Blank = en.Blank
 		node.PublicKey = en.PublicKey
 		node.SignPubHex = en.SignPubHex
+		node.MasterPubHex = en.MasterPubHex
+		node.DevicePubHex = en.DevicePubHex
 		node.JoinedEpoch = en.JoinedEpoch
 		if len(en.UnmergedLeaves) > 0 {
 			node.UnmergedLeaves = append([]int(nil), en.UnmergedLeaves...)
@@ -431,6 +446,12 @@ func (c *MLSCommit) CanonicalBytes() []byte {
 		strconv.Itoa(c.CommitterLeaf),
 		strconv.FormatUint(c.Epoch, 10),
 		strconv.Itoa(c.RemovedLeaf),
+	}
+	if len(c.RemovedLeaves) > 0 {
+		parts = append(parts, "removed_leaves", strconv.Itoa(len(c.RemovedLeaves)))
+		for _, rl := range c.RemovedLeaves {
+			parts = append(parts, strconv.Itoa(rl))
+		}
 	}
 	if c.AddedPackage != nil {
 		parts = append(

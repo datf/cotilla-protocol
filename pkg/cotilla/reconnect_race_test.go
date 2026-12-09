@@ -83,9 +83,9 @@ func setupFourPeerMissedWelcomeMesh(t *testing.T, deliverLaterCommitsLive bool) 
 	a.admissionMu.Lock()
 	a.mu.Lock()
 	chA := a.channelLocked(roomID)
-	recordInviteProvenanceLocked(chA, invB, idB.Address())
-	recordInviteProvenanceLocked(chA, invC, idC.Address())
-	recordInviteProvenanceLocked(chA, invD, idD.Address())
+	recordInviteProvenanceLocked(chA, invB, b.ChannelSessionAddress(roomID))
+	recordInviteProvenanceLocked(chA, invC, c.ChannelSessionAddress(roomID))
+	recordInviteProvenanceLocked(chA, invD, d.ChannelSessionAddress(roomID))
 	a.mu.Unlock()
 
 	getKeyPkg := func(n *Node) *KeyPackage {
@@ -94,7 +94,7 @@ func setupFourPeerMissedWelcomeMesh(t *testing.T, deliverLaterCommitsLive bool) 
 		return n.channelLocked(roomID).myKeyPackage
 	}
 
-	if _, err := a.admitMemberToTreeKEMInChannel(roomID, idB.Address(), getKeyPkg(b)); err != nil {
+	if _, err := a.admitMemberToTreeKEMInChannel(roomID, b.ChannelSessionAddress(roomID), getKeyPkg(b)); err != nil {
 		a.admissionMu.Unlock()
 		t.Fatalf("admit B (ep=2): %v", err)
 	}
@@ -106,11 +106,11 @@ func setupFourPeerMissedWelcomeMesh(t *testing.T, deliverLaterCommitsLive bool) 
 		connectBoth(c, b, trC, trB)
 		connectBoth(d, b, trD, trB)
 	}
-	if _, err := a.admitMemberToTreeKEMInChannel(roomID, idC.Address(), getKeyPkg(c)); err != nil {
+	if _, err := a.admitMemberToTreeKEMInChannel(roomID, c.ChannelSessionAddress(roomID), getKeyPkg(c)); err != nil {
 		a.admissionMu.Unlock()
 		t.Fatalf("admit C (ep=3): %v", err)
 	}
-	if _, err := a.admitMemberToTreeKEMInChannel(roomID, idD.Address(), getKeyPkg(d)); err != nil {
+	if _, err := a.admitMemberToTreeKEMInChannel(roomID, d.ChannelSessionAddress(roomID), getKeyPkg(d)); err != nil {
 		a.admissionMu.Unlock()
 		t.Fatalf("admit D (ep=4): %v", err)
 	}

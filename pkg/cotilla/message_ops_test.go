@@ -235,10 +235,7 @@ func TestMessageEditDeleteThreePeerMLSAndSecurity(t *testing.T) {
 		t.Fatalf("EvictPeer: %v", err)
 	}
 	waitCond(t, 2*time.Second, "charlie learns of eviction", func() bool {
-		charlie.mu.RLock()
-		ev := charlie.evictedPeers[charlie.Address()] > 0
-		charlie.mu.RUnlock()
-		return ev
+		return charlie.IsPeerEvicted(charlie.Address())
 	})
 	if _, err := charlie.EditMessage(envC.ID(), "post-evict edit"); err == nil {
 		t.Fatal("expected evicted charlie EditMessage to fail")

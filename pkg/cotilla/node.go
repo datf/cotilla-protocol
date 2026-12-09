@@ -51,6 +51,14 @@ type Hooks struct {
 	OnPeerCandidate      func(peers []string)
 	OnAppManifest        func(manifest *AppManifest, from string)
 	OnAppBundleReady     func(manifest *AppManifest, data []byte)
+	OnBinaryMessage      func(roomID, fromSessionPub, fromMasterPub string, payload []byte)
+	OnGroupProperties    func(roomID string, props *GroupProperties)
+	OnUserProfile        func(roomID string, profile *UserProfile)
+	OnAvatarReady        func(avatarHash, mime string, data []byte)
+	OnPairingRequest     func(req *PairingRequest, sasCode string)
+	OnPairingComplete    func(account *StoredAccount)
+	OnDeviceRevoked      func(roomID string, rev *DeviceRevocation)
+	OnAccountSyncUpdate  func(account *StoredAccount, cmd *AccountSyncCmd)
 	Log                  func(msg string)
 }
 
@@ -107,13 +115,29 @@ type Node struct {
 	dmScopes    map[string]*dmScope
 	activeCalls map[string]*callSession
 	callRoster  map[string]map[string]*CallPeerState
+
+	// 3-Tier Persistent Master/Device Identity, Account Sync & User Profiles
+	masterID         *MasterIdentity
+	deviceID         *DeviceIdentity
+	accountSync      *AccountSyncController
+	avatars          *avatarCache
+	localDisplayName string
+	localStatus      string
+	localAvatarHash  string
+	localAvatarMIME  string
+	localAvatarSize  int
+	localProfile     *UserProfile
 }
 
 // NewNode initializes a Cotilla mesh node with its primary private channel.
 func NewNode(id *Identity, roomID string, roomKey RoomKey, cfg Config, tr Transport, hooks Hooks) *Node {
 	cfg = cfg.withDefaults()
-	myKp, _ := NewKeyPackage(id)
-	primary := newChannelState(roomID, roomKey, ChannelPrivate, myKp, cfg)
+	primarySess, err := NewIdentity()
+	if err != nil {
+		primarySess = id
+	}
+	myKp, _ := NewKeyPackage(primarySess)
+	primary := newChannelState(roomID, roomKey, ChannelPrivate, primarySess, myKp, GroupTypeText, cfg)
 
 	n := &Node{
 		ID:             id,
@@ -134,6 +158,7 @@ func NewNode(id *Identity, roomID string, roomKey RoomKey, cfg Config, tr Transp
 		dmScopes:       make(map[string]*dmScope),
 		activeCalls:    make(map[string]*callSession),
 		callRoster:     make(map[string]map[string]*CallPeerState),
+		avatars:        newAvatarCache(MaxCachedAvatars),
 	}
 	if roomID != "" {
 		n.channels[roomID] = primary
@@ -142,8 +167,112 @@ func NewNode(id *Identity, roomID string, roomKey RoomKey, cfg Config, tr Transp
 	return n
 }
 
-// Address returns this node's hex Ed25519 public address.
+// Address returns this node's hex Ed25519 overlay transport public address.
 func (n *Node) Address() string { return n.ID.Address() }
+
+// MasterAddress returns the hex Ed25519 Master public key, or "" if ephemeral.
+func (n *Node) MasterAddress() string {
+	n.mu.RLock()
+	defer n.mu.RUnlock()
+	if n.masterID == nil {
+		return ""
+	}
+	return n.masterID.Address()
+}
+
+// DeviceAddress returns the hex Ed25519 Device public key, or "" if ephemeral.
+func (n *Node) DeviceAddress() string {
+	n.mu.RLock()
+	defer n.mu.RUnlock()
+	if n.deviceID == nil || n.deviceID.ID == nil {
+		return ""
+	}
+	return n.deviceID.ID.Address()
+}
+
+// ChannelSessionAddress returns the per-room ephemeral session public address for channelID.
+func (n *Node) ChannelSessionAddress(channelID string) string {
+	n.mu.RLock()
+	defer n.mu.RUnlock()
+	ch := n.channelLocked(channelID)
+	if ch == nil {
+		return n.Address()
+	}
+	return ch.sessionAddress(n.ID)
+}
+
+func (n *Node) newChannelStateLocked(roomID string, key RoomKey, kind ChannelKind, groupType GroupType) *ChannelState {
+	sess, err := NewIdentity()
+	if err != nil {
+		sess = n.ID
+	}
+	kp, _ := NewKeyPackage(sess)
+	ch := newChannelState(roomID, key, kind, sess, kp, groupType, n.Cfg)
+	ch.transportBySession[sess.Address()] = n.Address()
+	ch.sessionByTransport[n.Address()] = sess.Address()
+	if n.masterID != nil {
+		ch.sessionToMaster[sess.Address()] = n.masterID.Address()
+	}
+	if n.deviceID != nil && n.deviceID.ID != nil {
+		ch.sessionToDevice[sess.Address()] = n.deviceID.ID.Address()
+	}
+	return ch
+}
+
+// RotateChannelSessionKey generates a fresh ephemeral SessionKey + KeyPackage for channelID and announces PeerInfo.
+func (n *Node) RotateChannelSessionKey(channelID string) error {
+	n.mu.Lock()
+	ch := n.channelLocked(channelID)
+	if ch == nil {
+		n.mu.Unlock()
+		return fmt.Errorf("cotilla: not joined to channel %s", channelID)
+	}
+	newSess, err := NewIdentity()
+	if err != nil {
+		n.mu.Unlock()
+		return err
+	}
+	newKP, err := NewKeyPackage(newSess)
+	if err != nil {
+		newSess.Zeroize()
+		n.mu.Unlock()
+		return err
+	}
+	if ch.sessionID != nil && ch.sessionID != n.ID {
+		ch.sessionID.Zeroize()
+	}
+	ch.sessionID = newSess
+	ch.myKeyPackage = newKP
+	ch.transportBySession[newSess.Address()] = n.Address()
+	ch.sessionByTransport[n.Address()] = newSess.Address()
+	if n.masterID != nil {
+		ch.sessionToMaster[newSess.Address()] = n.masterID.Address()
+	}
+	if n.deviceID != nil && n.deviceID.ID != nil {
+		ch.sessionToDevice[newSess.Address()] = n.deviceID.ID.Address()
+	}
+	n.mu.Unlock()
+
+	n.sendPeerInfoTo(ch, BroadcastAddr)
+	return nil
+}
+
+func (n *Node) isSelfEvictedLocked(ch *ChannelState) bool {
+	if ch == nil {
+		return false
+	}
+	sessAddr := ch.sessionAddress(n.ID)
+	if ch.evictedPeers[sessAddr] > 0 || ch.evictedPeers[n.Address()] > 0 {
+		return true
+	}
+	if n.masterID != nil && ch.evictedMasters[n.masterID.Address()] > 0 {
+		return true
+	}
+	if n.deviceID != nil && n.deviceID.ID != nil && ch.revokedDevices[n.deviceID.ID.Address()] != nil {
+		return true
+	}
+	return false
+}
 
 func (n *Node) log(format string, args ...any) {
 	if n.Hooks.Log != nil {
@@ -152,7 +281,10 @@ func (n *Node) log(format string, args ...any) {
 }
 
 func (n *Node) channelLocked(channelID string) *ChannelState {
-	if channelID == "" || channelID == n.RoomID {
+	if channelID == "" || (n.ChannelState != nil && channelID == n.ChannelState.RoomID) {
+		if n.ChannelState == nil || n.ChannelState.RoomID == "" {
+			return nil
+		}
 		return n.ChannelState
 	}
 	return n.channels[channelID]
@@ -178,19 +310,32 @@ func (n *Node) isEvictedEverywhereLocked(addr string) bool {
 		if len(n.dmScopes) > 0 {
 			return false
 		}
-	} else {
-		for _, dm := range n.dmScopes {
-			if dm != nil && dm.PeerAddr == addr {
+		for _, ch := range n.channels {
+			if !n.isSelfEvictedLocked(ch) {
 				return false
 			}
 		}
+		return true
 	}
-	for _, ch := range n.channels {
-		if ch.evictedPeers[addr] == 0 {
+	for _, dm := range n.dmScopes {
+		if dm != nil && (dm.PeerAddr == addr || dm.PeerMasterPub == addr) {
 			return false
 		}
 	}
-	return true
+	matchedAny := false
+	for _, ch := range n.channels {
+		sess := addr
+		if mapped := ch.sessionByTransport[addr]; mapped != "" {
+			sess = mapped
+		}
+		master := ch.sessionToMaster[sess]
+		if ch.evictedPeers[addr] > 0 || ch.evictedPeers[sess] > 0 || (master != "" && ch.evictedMasters[master] > 0) || ch.evictedMasters[addr] > 0 {
+			matchedAny = true
+			continue
+		}
+		return false
+	}
+	return matchedAny
 }
 
 // Overlay returns the node's HyParView membership view.
@@ -333,17 +478,27 @@ func (n *Node) JoinChannel(channelID string) error {
 }
 
 func (n *Node) joinTypedChannel(roomID string, key RoomKey, kind ChannelKind, invite *ChannelInvite) error {
+	return n.joinTypedChannelWithGroupType(roomID, key, kind, GroupTypeText, invite)
+}
+
+func (n *Node) joinBinaryChannelWithRejoin(roomID string, key RoomKey) error {
+	return n.joinTypedChannelWithGroupType(roomID, key, ChannelPrivate, GroupTypeBinary, nil)
+}
+
+func (n *Node) joinTypedChannelWithGroupType(roomID string, key RoomKey, kind ChannelKind, groupType GroupType, invite *ChannelInvite) error {
 	if roomID == "" {
 		return errors.New("cotilla: channel ID cannot be empty")
+	}
+	if invite != nil && invite.GroupProps != nil && invite.GroupProps.Type != "" {
+		groupType = invite.GroupProps.Type
+	}
+	if groupType == "" {
+		groupType = GroupTypeText
 	}
 	n.mu.Lock()
 	ch := n.channels[roomID]
 	if ch == nil {
-		myKp := n.myKeyPackage
-		if myKp == nil {
-			myKp, _ = NewKeyPackage(n.ID)
-		}
-		ch = newChannelState(roomID, key, kind, myKp, n.Cfg)
+		ch = n.newChannelStateLocked(roomID, key, kind, groupType)
 		n.channels[roomID] = ch
 		n.channelsByHash[ch.ChannelHash] = ch
 	} else {
@@ -351,6 +506,10 @@ func (n *Node) joinTypedChannel(roomID string, key RoomKey, kind ChannelKind, in
 	}
 	if invite != nil {
 		ch.channelInvite = invite
+		if invite.GroupProps != nil && ch.groupProps == nil && VerifyGroupProperties(invite.GroupProps) == nil {
+			ch.groupProps = invite.GroupProps.Clone()
+			ch.groupType = invite.GroupProps.Type
+		}
 	}
 	n.mu.Unlock()
 
@@ -472,19 +631,24 @@ func (n *Node) SendChannelMessage(channelID, text string) (*Envelope, error) {
 		n.mu.RUnlock()
 		return nil, fmt.Errorf("cotilla: not joined to channel %s", channelID)
 	}
-	if ch.evictedPeers[n.Address()] > 0 {
+	if ch.groupType == GroupTypeBinary {
+		n.mu.RUnlock()
+		return nil, errors.New("cotilla: text chat messages are forbidden on type:\"binary\" channels")
+	}
+	if n.isSelfEvictedLocked(ch) {
 		n.mu.RUnlock()
 		return nil, errors.New("cotilla: evicted peer cannot send messages")
 	}
 	key, epoch := ch.activeKeyAndEpoch()
 	roomID := ch.RoomID
+	sessID := ch.sessionIdentity(n.ID)
 	n.mu.RUnlock()
 
 	plain, err := json.Marshal(ChatPayload{Type: "chat", Text: text})
 	if err != nil {
 		return nil, err
 	}
-	env, err := NewEnvelopeWithEpoch(n.ID, roomID, key, epoch, plain)
+	env, err := NewEnvelopeWithEpoch(sessID, roomID, key, epoch, plain)
 	if err != nil {
 		return nil, err
 	}
@@ -535,11 +699,17 @@ func (n *Node) decryptAndStoreEnvelope(ch *ChannelState, env *Envelope, isCatchU
 	n.mu.Lock()
 	defer n.mu.Unlock()
 
-	if ch.IsAppDist {
+	if ch.IsAppDist || ch.groupType == GroupTypeBinary {
 		return nil, false
 	}
 
 	if ch.evictedPeers[env.AuthorPubKey] > 0 && env.EpochID >= ch.evictedPeers[env.AuthorPubKey] {
+		return nil, false
+	}
+	if master := ch.sessionToMaster[env.AuthorPubKey]; master != "" && ch.evictedMasters[master] > 0 && env.EpochID >= ch.evictedMasters[master] {
+		return nil, false
+	}
+	if dev := ch.sessionToDevice[env.AuthorPubKey]; dev != "" && ch.revokedDevices[dev] != nil {
 		return nil, false
 	}
 	if _, seen := ch.seenEnvelopes[env.ID()]; seen {
@@ -565,6 +735,85 @@ func (n *Node) decryptAndStoreEnvelope(ch *ChannelState, env *Envelope, isCatchU
 	}
 	applyEventsToRingBufferLocked(ch, events)
 	return events, true
+}
+
+// LeaveChannel cleanly leaves a single channel without stopping the Node,
+// overlay transport, or loaded Master account / binary sync group.
+func (n *Node) LeaveChannel(roomID string) {
+	if roomID == "" {
+		return
+	}
+	_ = n.LeaveCall(roomID)
+	n.mu.Lock()
+	ch := n.channels[roomID]
+	if ch == nil {
+		n.mu.Unlock()
+		return
+	}
+	tag := fmt.Sprintf("group:%d", ch.ChannelHash)
+	delete(n.channels, roomID)
+	delete(n.channelsByHash, ch.ChannelHash)
+	zeroizeBytes(ch.RoomKey[:])
+	zeroizeBytes(ch.BootstrapKey[:])
+	for ep, k := range ch.epochKeys {
+		zeroizeBytes(k[:])
+		delete(ch.epochKeys, ep)
+	}
+	if ch.sessionID != nil && ch.sessionID != n.ID {
+		ch.sessionID.Zeroize()
+	}
+	if n.ChannelState == ch {
+		var replacement *ChannelState
+		for _, other := range n.channels {
+			if other.groupType != GroupTypeBinary {
+				replacement = other
+				break
+			}
+		}
+		if replacement != nil {
+			n.ChannelState = replacement
+		} else {
+			n.ChannelState = newChannelState("", RoomKey{}, ChannelPrivate, n.ID, nil, GroupTypeText, n.Cfg)
+		}
+	}
+	n.mu.Unlock()
+	if n.broadcaster != nil {
+		n.broadcaster.MarkSatisfied(tag)
+	}
+}
+
+// AttachPrimaryChannel joins or switches the primary text room on an existing Node
+// without tearing down the overlay, Master account, or binary sync group.
+func (n *Node) AttachPrimaryChannel(roomID string, key RoomKey, isCreator bool, name, description string) (*ChannelState, error) {
+	if roomID == "" {
+		return nil, errors.New("cotilla: roomID required")
+	}
+	n.mu.RLock()
+	prevPrimary := ""
+	if n.ChannelState != nil && n.ChannelState.RoomID != "" && n.ChannelState.RoomID != roomID && n.ChannelState.groupType != GroupTypeBinary {
+		prevPrimary = n.ChannelState.RoomID
+	}
+	n.mu.RUnlock()
+	if prevPrimary != "" {
+		n.LeaveChannel(prevPrimary)
+	}
+
+	if isCreator {
+		if err := n.CreateChannelWithProps(roomID, key, ChannelPrivate, GroupTypeText, name, description); err != nil {
+			return nil, err
+		}
+	} else {
+		if err := n.JoinPrivateChannel(roomID, key, nil); err != nil {
+			return nil, err
+		}
+	}
+	n.mu.Lock()
+	ch := n.channels[roomID]
+	if ch != nil {
+		n.ChannelState = ch
+	}
+	n.mu.Unlock()
+	return ch, nil
 }
 
 // Leave broadcasts a signed voluntary departure packet and stops background loops.
@@ -663,12 +912,13 @@ func (n *Node) maintainGroupQuotas() {
 		if n.overlay.ChannelPeerCount(ch.ChannelHash) < n.Cfg.GroupTargetPeers(ch.Kind) {
 			need = append(need, ch)
 		}
-		if ch.Kind == ChannelPrivate && !ch.IsAppDist && ch.evictedPeers[n.Address()] == 0 {
-			if ch.channelInvite != nil && ch.joinedEpoch == 0 && (ch.lastPeerInfoAt.IsZero() || now.Sub(ch.lastPeerInfoAt) >= 2*time.Second) {
+		if ch.Kind == ChannelPrivate && !ch.IsAppDist && !n.isSelfEvictedLocked(ch) {
+			canAutoJoin := ch.channelInvite != nil || n.masterID != nil
+			if canAutoJoin && ch.joinedEpoch == 0 && (ch.lastPeerInfoAt.IsZero() || now.Sub(ch.lastPeerInfoAt) >= 2*time.Second) {
 				ch.lastPeerInfoAt = now
 				needAdmit = true
 			}
-			if ch.joinedEpoch > 0 || ch.channelInvite != nil {
+			if ch.joinedEpoch > 0 || canAutoJoin {
 				ch.syncMutex.Lock()
 				stale := !ch.syncActive && (ch.syncLastReqAt.IsZero() || now.Sub(ch.syncLastReqAt) >= 6*time.Second)
 				ch.syncMutex.Unlock()

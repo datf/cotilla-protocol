@@ -119,7 +119,39 @@ func (gc GroupContext) Bytes() []byte {
 	return EncodeCanonical("MLS 1.0 GroupContext", gc.GroupID, strconv.FormatUint(gc.Epoch, 10), hex.EncodeToString(gc.TreeHash[:]), hex.EncodeToString(gc.ConfirmedTranscriptHash[:]))
 }
 
+func (g *MLSGroup) blankLeafLocked(leafIdx int) {
+	oldNode := g.Tree.Nodes[2*leafIdx]
+	if oldNode.PrivateKey != nil {
+		zeroizeBytes(oldNode.PrivateKey[:])
+	}
+	oldNode.Blank = true
+	oldNode.PublicKey = [32]byte{}
+	oldNode.PrivateKey = nil
+	oldNode.SignPubHex = ""
+	oldNode.MasterPubHex = ""
+	oldNode.DevicePubHex = ""
+	oldNode.JoinedEpoch = 0
+	g.Tree.clearLeafFromUnmerged(leafIdx)
+	curr := oldNode.Parent
+	for curr != -1 && curr < len(g.Tree.Nodes) {
+		if g.Tree.Nodes[curr].PrivateKey != nil {
+			zeroizeBytes(g.Tree.Nodes[curr].PrivateKey[:])
+		}
+		g.Tree.Nodes[curr].Blank = true
+		g.Tree.Nodes[curr].PublicKey = [32]byte{}
+		g.Tree.Nodes[curr].PrivateKey = nil
+		g.Tree.Nodes[curr].UnmergedLeaves = nil
+		curr = g.Tree.Nodes[curr].Parent
+	}
+}
+
 func (g *MLSGroup) CreateAddCommit(pkg *KeyPackage) (*MLSCommit, *MLSWelcome, error) {
+	return g.CreateAddCommitWithMeta(pkg, "", "", nil, nil)
+}
+
+// CreateAddCommitWithMeta adds pkg with optional MasterPub/DevicePub metadata, atomically blanking
+// any staleLeaves (e.g., an older session leaf from the same DevicePub) and embedding snapshot in Welcome.
+func (g *MLSGroup) CreateAddCommitWithMeta(pkg *KeyPackage, masterPub, devicePub string, staleLeaves []int, snapshot *GroupMembershipSnapshot) (*MLSCommit, *MLSWelcome, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
@@ -134,40 +166,34 @@ func (g *MLSGroup) CreateAddCommit(pkg *KeyPackage) (*MLSCommit, *MLSWelcome, er
 		return nil, nil, errors.New("treekem: invalid key package signature")
 	}
 
-	// If this identity already occupies a leaf (e.g. F5 browser refresh with a new KeyPackage),
-	// blank the old leaf and its direct path first so it gets cleanly replaced without duplicate leaves.
-	removedLeaf := -1
+	// Collect any existing leaf for pkg.SignPub plus caller-specified stale leaves (same device).
+	removedSet := make(map[int]bool)
 	for i := 0; i < g.Tree.NumLeaves; i++ {
 		if !g.Tree.Nodes[2*i].Blank && g.Tree.Nodes[2*i].SignPubHex == pkg.SignPub {
 			if i == g.MyLeafIndex {
 				return nil, nil, errors.New("treekem: cannot re-add self via add commit")
 			}
-			removedLeaf = i
-			break
+			removedSet[i] = true
 		}
 	}
-	if removedLeaf != -1 {
-		oldNode := g.Tree.Nodes[2*removedLeaf]
-		if oldNode.PrivateKey != nil {
-			zeroizeBytes(oldNode.PrivateKey[:])
+	for _, sl := range staleLeaves {
+		if sl >= 0 && sl < g.Tree.NumLeaves && sl != g.MyLeafIndex && !g.Tree.Nodes[2*sl].Blank {
+			removedSet[sl] = true
 		}
-		oldNode.Blank = true
-		oldNode.PublicKey = [32]byte{}
-		oldNode.PrivateKey = nil
-		oldNode.SignPubHex = ""
-		oldNode.JoinedEpoch = 0
-		g.Tree.clearLeafFromUnmerged(removedLeaf)
-		curr := oldNode.Parent
-		for curr != -1 && curr < len(g.Tree.Nodes) {
-			if g.Tree.Nodes[curr].PrivateKey != nil {
-				zeroizeBytes(g.Tree.Nodes[curr].PrivateKey[:])
+	}
+	removedLeaf := -1
+	var removedLeaves []int
+	for i := 0; i < g.Tree.NumLeaves; i++ {
+		if removedSet[i] {
+			g.blankLeafLocked(i)
+			if removedLeaf == -1 {
+				removedLeaf = i
 			}
-			g.Tree.Nodes[curr].Blank = true
-			g.Tree.Nodes[curr].PublicKey = [32]byte{}
-			g.Tree.Nodes[curr].PrivateKey = nil
-			g.Tree.Nodes[curr].UnmergedLeaves = nil
-			curr = g.Tree.Nodes[curr].Parent
+			removedLeaves = append(removedLeaves, i)
 		}
+	}
+	if len(removedLeaves) <= 1 {
+		removedLeaves = nil
 	}
 
 	// 1. Find first blank leaf or expand tree
@@ -189,6 +215,8 @@ func (g *MLSGroup) CreateAddCommit(pkg *KeyPackage) (*MLSCommit, *MLSWelcome, er
 	newLeafNode.PublicKey = pkg.InitKey
 	newLeafNode.PrivateKey = nil
 	newLeafNode.SignPubHex = pkg.SignPub
+	newLeafNode.MasterPubHex = masterPub
+	newLeafNode.DevicePubHex = devicePub
 	newLeafNode.JoinedEpoch = g.Epoch + 1
 	g.Tree.addUnmergedLeaf(newLeafIdx)
 
@@ -206,6 +234,7 @@ func (g *MLSGroup) CreateAddCommit(pkg *KeyPackage) (*MLSCommit, *MLSWelcome, er
 		CommitterLeaf: g.MyLeafIndex,
 		Epoch:         g.Epoch + 1,
 		RemovedLeaf:   removedLeaf,
+		RemovedLeaves: removedLeaves,
 		AddedPackage:  pkg,
 		Path:          path,
 		TreeNodes:     g.exportTreeNodes(),
@@ -263,6 +292,7 @@ func (g *MLSGroup) CreateAddCommit(pkg *KeyPackage) (*MLSCommit, *MLSWelcome, er
 		TreeHash:                g.Tree.TreeHash(),
 		ConfirmedTranscriptHash: newTranscript,
 		ConfirmationTag:         commit.ConfirmationTag,
+		Snapshot:                snapshot,
 	}
 	welcome.Signature = ed25519.Sign(g.LocalIdentity.SignPriv, welcome.CanonicalBytes())
 
@@ -276,46 +306,48 @@ func (g *MLSGroup) CreateAddCommit(pkg *KeyPackage) (*MLSCommit, *MLSWelcome, er
 
 // CreateRemoveCommit proposes and commits removing (evicting) a member from targetLeaf.
 func (g *MLSGroup) CreateRemoveCommit(targetLeaf int) (*MLSCommit, error) {
+	return g.CreateRemoveLeavesCommit([]int{targetLeaf})
+}
+
+// CreateRemoveLeavesCommit atomically removes one or more member leaves in a single MLS epoch ratchet.
+func (g *MLSGroup) CreateRemoveLeavesCommit(targetLeaves []int) (*MLSCommit, error) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
 	if g.MyLeafIndex < 0 || g.MyLeafIndex >= g.Tree.NumLeaves || g.Tree.Nodes[2*g.MyLeafIndex].Blank {
 		return nil, ErrTreeKEMEvictedMember
 	}
-
-	if targetLeaf < 0 || targetLeaf >= g.Tree.NumLeaves {
+	if len(targetLeaves) == 0 {
 		return nil, ErrTreeKEMLeafNotFound
 	}
-	if targetLeaf == g.MyLeafIndex {
-		return nil, errors.New("treekem: cannot evict self")
-	}
 
-	targetNode := g.Tree.Nodes[2*targetLeaf]
-	if targetNode.Blank {
+	seen := make(map[int]bool, len(targetLeaves))
+	var valid []int
+	for _, tl := range targetLeaves {
+		if tl < 0 || tl >= g.Tree.NumLeaves {
+			return nil, ErrTreeKEMLeafNotFound
+		}
+		if tl == g.MyLeafIndex {
+			return nil, errors.New("treekem: cannot evict self")
+		}
+		if seen[tl] {
+			continue
+		}
+		if g.Tree.Nodes[2*tl].Blank {
+			if len(targetLeaves) == 1 {
+				return nil, errors.New("treekem: member already blank/evicted")
+			}
+			continue
+		}
+		seen[tl] = true
+		valid = append(valid, tl)
+	}
+	if len(valid) == 0 {
 		return nil, errors.New("treekem: member already blank/evicted")
 	}
 
-	// 1. Blank the evicted leaf and clear ancestor keys + unmerged tracking
-	if targetNode.PrivateKey != nil {
-		zeroizeBytes(targetNode.PrivateKey[:])
-	}
-	targetNode.Blank = true
-	targetNode.PublicKey = [32]byte{}
-	targetNode.PrivateKey = nil
-	targetNode.SignPubHex = ""
-	targetNode.JoinedEpoch = 0
-	g.Tree.clearLeafFromUnmerged(targetLeaf)
-
-	curr := targetNode.Parent
-	for curr != -1 && curr < len(g.Tree.Nodes) {
-		if g.Tree.Nodes[curr].PrivateKey != nil {
-			zeroizeBytes(g.Tree.Nodes[curr].PrivateKey[:])
-		}
-		g.Tree.Nodes[curr].Blank = true
-		g.Tree.Nodes[curr].PublicKey = [32]byte{}
-		g.Tree.Nodes[curr].PrivateKey = nil
-		g.Tree.Nodes[curr].UnmergedLeaves = nil
-		curr = g.Tree.Nodes[curr].Parent
+	for _, tl := range valid {
+		g.blankLeafLocked(tl)
 	}
 
 	// 2. Committer builds direct path to fresh root secret
@@ -324,11 +356,16 @@ func (g *MLSGroup) CreateRemoveCommit(targetLeaf int) (*MLSCommit, error) {
 		return nil, err
 	}
 
+	var multiRemoved []int
+	if len(valid) > 1 {
+		multiRemoved = valid
+	}
 	commit := &MLSCommit{
 		GroupID:       g.GroupID,
 		CommitterLeaf: g.MyLeafIndex,
 		Epoch:         g.Epoch + 1,
-		RemovedLeaf:   targetLeaf,
+		RemovedLeaf:   valid[0],
+		RemovedLeaves: multiRemoved,
 		AddedPackage:  nil,
 		Path:          path,
 		TreeNodes:     g.exportTreeNodes(),
@@ -577,6 +614,55 @@ func (g *MLSGroup) FindLeafByAddress(signPubHex string) int {
 		}
 	}
 	return -1
+}
+
+// FindLeavesByMaster returns all non-blank leaf indices belonging to masterPubHex.
+func (g *MLSGroup) FindLeavesByMaster(masterPubHex string) []int {
+	if masterPubHex == "" {
+		return nil
+	}
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	var leaves []int
+	for i := 0; i < g.Tree.NumLeaves; i++ {
+		node := g.Tree.Nodes[2*i]
+		if !node.Blank && node.MasterPubHex == masterPubHex {
+			leaves = append(leaves, i)
+		}
+	}
+	return leaves
+}
+
+// FindLeavesByDevice returns all non-blank leaf indices belonging to devicePubHex.
+func (g *MLSGroup) FindLeavesByDevice(devicePubHex string) []int {
+	if devicePubHex == "" {
+		return nil
+	}
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	var leaves []int
+	for i := 0; i < g.Tree.NumLeaves; i++ {
+		node := g.Tree.Nodes[2*i]
+		if !node.Blank && node.DevicePubHex == devicePubHex {
+			leaves = append(leaves, i)
+		}
+	}
+	return leaves
+}
+
+// SetLeafIdentityMeta annotates an existing non-blank leaf with its verified MasterPub and DevicePub.
+func (g *MLSGroup) SetLeafIdentityMeta(leafIdx int, masterPubHex, devicePubHex string) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if leafIdx < 0 || leafIdx >= g.Tree.NumLeaves {
+		return
+	}
+	node := g.Tree.Nodes[2*leafIdx]
+	if node == nil || node.Blank {
+		return
+	}
+	node.MasterPubHex = masterPubHex
+	node.DevicePubHex = devicePubHex
 }
 
 // EnsureMemberLeaf ensures that a member with the given address and init key is present in a leaf.

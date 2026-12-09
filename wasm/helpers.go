@@ -48,6 +48,14 @@ var (
 	jsOnChannelDiscovered  js.Value
 	jsOnAppManifest        js.Value
 	jsOnAppBundleReady     js.Value
+	jsOnBinaryMessage      js.Value
+	jsOnGroupProperties    js.Value
+	jsOnUserProfile        js.Value
+	jsOnAvatarReady        js.Value
+	jsOnPairingRequest     js.Value
+	jsOnPairingComplete    js.Value
+	jsOnDeviceRevoked      js.Value
+	jsOnAccountSyncUpdate  js.Value
 
 	quitCh        = make(chan struct{})
 	quitOnce      sync.Once
@@ -209,6 +217,7 @@ func sframeBundleToJS(b *cot.SFrameKeyBundle) map[string]any {
 
 func cleanupSession() {
 	if node != nil {
+		node.UnloadAccount()
 		node.StopMeshSupervisor()
 		_ = node.Leave()
 		node = nil
@@ -425,6 +434,53 @@ func buildNodeHooks() cot.Hooks {
 			if jsOnAppBundleReady.Type() == js.TypeFunction {
 				mBytes, _ := json.Marshal(m)
 				jsOnAppBundleReady.Invoke(string(mBytes), bytesToJSUint8Array(data))
+			}
+		},
+		OnBinaryMessage: func(roomID, fromSessionPub, fromMasterPub string, payload []byte) {
+			if jsOnBinaryMessage.Type() == js.TypeFunction {
+				jsOnBinaryMessage.Invoke(roomID, fromSessionPub, fromMasterPub, bytesToJSUint8Array(payload))
+			}
+		},
+		OnGroupProperties: func(roomID string, props *cot.GroupProperties) {
+			if jsOnGroupProperties.Type() == js.TypeFunction {
+				b, _ := json.Marshal(props)
+				jsOnGroupProperties.Invoke(roomID, string(b))
+			}
+		},
+		OnUserProfile: func(roomID string, profile *cot.UserProfile) {
+			if jsOnUserProfile.Type() == js.TypeFunction {
+				b, _ := json.Marshal(profile)
+				jsOnUserProfile.Invoke(roomID, string(b))
+			}
+		},
+		OnAvatarReady: func(avatarHash, mime string, data []byte) {
+			if jsOnAvatarReady.Type() == js.TypeFunction {
+				jsOnAvatarReady.Invoke(avatarHash, mime, bytesToJSUint8Array(data))
+			}
+		},
+		OnPairingRequest: func(req *cot.PairingRequest, sasCode string) {
+			if jsOnPairingRequest.Type() == js.TypeFunction {
+				b, _ := json.Marshal(req)
+				jsOnPairingRequest.Invoke(string(b), sasCode)
+			}
+		},
+		OnPairingComplete: func(acct *cot.StoredAccount) {
+			if jsOnPairingComplete.Type() == js.TypeFunction {
+				b, _ := json.Marshal(acct)
+				jsOnPairingComplete.Invoke(string(b))
+			}
+		},
+		OnDeviceRevoked: func(roomID string, rev *cot.DeviceRevocation) {
+			if jsOnDeviceRevoked.Type() == js.TypeFunction {
+				b, _ := json.Marshal(rev)
+				jsOnDeviceRevoked.Invoke(roomID, string(b))
+			}
+		},
+		OnAccountSyncUpdate: func(acct *cot.StoredAccount, cmd *cot.AccountSyncCmd) {
+			if jsOnAccountSyncUpdate.Type() == js.TypeFunction {
+				ab, _ := json.Marshal(acct)
+				cb, _ := json.Marshal(cmd)
+				jsOnAccountSyncUpdate.Invoke(string(ab), string(cb))
 			}
 		},
 		Log: func(msg string) {

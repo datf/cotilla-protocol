@@ -46,26 +46,42 @@ func jsJoinRoom(this js.Value, args []js.Value) any {
 		return errResult(err)
 	}
 
-	cleanupSession()
-
 	var stunURLs []string
 	if len(args) >= 4 && args[3].Type() == js.TypeString && args[3].String() != "" {
 		stunURLs = []string{args[3].String()}
 	}
-	ensureTransport(stunURLs)
-	node = cot.NewNode(self, roomID, key, protocolCfg, pion, buildNodeHooks())
-
-	if len(args) >= 3 && args[2].Bool() {
-		if err := node.InitGenesisEpoch(); err != nil {
-			return errResult(err)
+	if node == nil {
+		ensureTransport(stunURLs)
+		node = cot.NewNode(self, roomID, key, protocolCfg, pion, buildNodeHooks())
+		if len(args) >= 3 && args[2].Bool() {
+			if err := node.InitGenesisEpoch(); err != nil {
+				return errResult(err)
+			}
 		}
+		node.StartMeshSupervisor(context.Background(), 2*time.Second)
+		return result(map[string]string{"status": "ok", "roomID": roomID})
 	}
-	node.StartMeshSupervisor(context.Background(), 2*time.Second)
+
+	isCreator := len(args) >= 3 && args[2].Bool()
+	if _, err := node.AttachPrimaryChannel(roomID, key, isCreator, "", ""); err != nil {
+		return errResult(err)
+	}
 	return result(map[string]string{"status": "ok", "roomID": roomID})
 }
 
 func jsLeaveRoom(this js.Value, args []js.Value) any {
-	cleanupSession()
+	if node != nil {
+		target := ""
+		if len(args) >= 1 && args[0].Type() == js.TypeString {
+			target = args[0].String()
+		}
+		if target == "" && node.ChannelState != nil {
+			target = node.ChannelState.RoomID
+		}
+		if target != "" {
+			node.LeaveChannel(target)
+		}
+	}
 	return result(map[string]string{"status": "left"})
 }
 

@@ -41,6 +41,8 @@ type CallMediaTransport struct {
 	onPeerState       func(scopeID, peerAddr string, state webrtc.PeerConnectionState)
 	onError           func(scopeID, peerAddr, op string, err error)
 	onKeyFrameRequest func(scopeID string)
+	selfResolver      func(scopeID string) string
+	scopeSelf         map[string]string
 	pendingOffers     map[callPeerKey]bool
 
 	encAudio atomic.Uint64
@@ -64,6 +66,7 @@ func NewCallMediaTransport(self string, stunURLs []string, signalSender func(sco
 		self:          self,
 		config:        cfg,
 		signalSender:  signalSender,
+		scopeSelf:     make(map[string]string),
 		pendingOffers: make(map[callPeerKey]bool),
 	}
 	t.initCallPlatform()
@@ -138,11 +141,30 @@ func (t *CallMediaTransport) Stats() CallMediaStats {
 	}
 }
 
+func (t *CallMediaTransport) selfForScope(scopeID string) string {
+	t.mu.Lock()
+	if s := t.scopeSelf[scopeID]; s != "" {
+		t.mu.Unlock()
+		return s
+	}
+	res := t.selfResolver
+	t.mu.Unlock()
+	if res != nil && scopeID != "" {
+		if s := res(scopeID); s != "" {
+			return s
+		}
+	}
+	return t.self
+}
+
 // AttachNode wires a cotilla.Node's Hooks onto t while preserving any existing hook handlers in base.
 func (t *CallMediaTransport) AttachNode(n *cot.Node, base cot.Hooks) cot.Hooks {
 	grace := cot.DefaultConfig().CallEpochGrace
 	if n != nil {
 		grace = n.Cfg.CallEpochGrace
+		t.mu.Lock()
+		t.selfResolver = n.ChannelSessionAddress
+		t.mu.Unlock()
 	}
 	if base.OnSFrameKeysUpdated != nil {
 		prevKeys := base.OnSFrameKeysUpdated
@@ -212,14 +234,15 @@ func (t *CallMediaTransport) clearPendingOffer(key callPeerKey) {
 // HandlePresence handles a peer call join/update/leave, initiating the secondary WebRTC offer
 // from the deterministic lower address to avoid SDP glare.
 func (t *CallMediaTransport) HandlePresence(scopeID, from string, payload *cot.CallPresencePayload) {
-	if from == "" || from == t.self || payload == nil {
+	selfAddr := t.selfForScope(scopeID)
+	if from == "" || from == selfAddr || payload == nil {
 		return
 	}
 	if payload.Action == "leave" {
 		t.ClosePeer(scopeID, from)
 		return
 	}
-	if t.self >= from {
+	if selfAddr >= from {
 		return
 	}
 	key := callPeerKey{ScopeID: scopeID, PeerAddr: from}
@@ -260,8 +283,9 @@ func (t *CallMediaTransport) HandlePresence(scopeID, from string, payload *cot.C
 // InitiateCallPeers initiates secondary WebRTC offers toward already-active call peers
 // for which the local node holds the deterministic lower address.
 func (t *CallMediaTransport) InitiateCallPeers(scopeID string, peers []cot.CallPeerState) {
+	selfAddr := t.selfForScope(scopeID)
 	for _, p := range peers {
-		if p.Address == "" || p.Address == t.self {
+		if p.Address == "" || p.Address == selfAddr {
 			continue
 		}
 		t.HandlePresence(scopeID, p.Address, &cot.CallPresencePayload{
@@ -280,7 +304,7 @@ func (t *CallMediaTransport) InitiateCallPeers(scopeID string, peers []cot.CallP
 
 // HandleSignal processes an authenticated & decrypted secondary WebRTC signal for scopeID.
 func (t *CallMediaTransport) HandleSignal(sig *cot.CallSignalPayload) {
-	if sig == nil || sig.ScopeID == "" || sig.From == "" || sig.From == t.self {
+	if sig == nil || sig.ScopeID == "" || sig.From == "" || sig.From == t.selfForScope(sig.ScopeID) {
 		return
 	}
 	switch sig.Kind {

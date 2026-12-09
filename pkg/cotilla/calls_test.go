@@ -157,7 +157,7 @@ func TestMultiPeerMLSCallIsolationAndEvictionVsDM(t *testing.T) {
 	for !sawGroupACloseOnA {
 		select {
 		case ev := <-closedEvents:
-			if ev == "A:"+roomID+":"+nodeC.Address() {
+			if ev == "A:"+roomID+":"+nodeC.ChannelSessionAddress(roomID) {
 				sawGroupACloseOnA = true
 			}
 			if ev == "A:"+dmRoom+":"+nodeC.Address() || ev == "C:"+dmRoom+":"+nodeA.Address() {

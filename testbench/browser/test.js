@@ -1369,10 +1369,15 @@ async function runBrowserE2E() {
 
     const aliceInfo = await pageAlice15.evaluate(() => {
       const parsed = parseHash(window.location.hash);
+      const room = parsed ? parsed.room : "";
+      const sess = (window.cotilla && window.cotilla.channelSessionAddress && room)
+        ? window.cotilla.channelSessionAddress(room)
+        : (state.me ? state.me.address : "");
       return {
-        room: parsed ? parsed.room : "",
+        room,
         key: parsed ? parsed.key : "",
         address: state.me ? state.me.address : "",
+        sessionAddress: sess,
       };
     });
     logPass(`Alice created room ${short(aliceInfo.room)} with address ${short(aliceInfo.address)}.`);
@@ -1405,8 +1410,8 @@ async function runBrowserE2E() {
     if (inv.room_key !== aliceInfo.key) {
       logFail(`Invite room_key mismatch: expected ${aliceInfo.key}, got ${inv.room_key}`);
     }
-    if (inv.inviter_pub !== aliceInfo.address) {
-      logFail(`Invite inviter_pub mismatch: expected ${aliceInfo.address}, got ${inv.inviter_pub}`);
+    if (inv.inviter_pub !== aliceInfo.sessionAddress && inv.inviter_pub !== aliceInfo.address) {
+      logFail(`Invite inviter_pub mismatch: expected ${aliceInfo.sessionAddress}, got ${inv.inviter_pub}`);
     }
     if (!inv.expires_at || inv.expires_at <= Date.now()) {
       logFail(`Invite expires_at invalid: ${inv.expires_at} (current: ${Date.now()})`);

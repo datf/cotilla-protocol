@@ -37,6 +37,17 @@ func (n *Node) SendDirectInviteWithKey(targetSignPub, targetEncPubHex, inviteTyp
 		Title:     title,
 		CreatedAt: time.Now().UnixMilli(),
 	}
+	n.mu.RLock()
+	if n.masterID != nil && n.deviceID != nil && n.deviceID.Cert != nil {
+		payload.SenderMasterPub = n.masterID.Address()
+		if sc, err := n.deviceID.SignRoomSessionCert(payload.RoomID, n.ID, DefaultSessionCertTTL); err == nil {
+			payload.SenderCertChain = (&IdentityCertChain{
+				DeviceCert:  n.deviceID.Cert,
+				SessionCert: sc,
+			}).Redacted()
+		}
+	}
+	n.mu.RUnlock()
 	inv, err := n.buildSignedDirectInvite(targetSignPub, targetEnc, payload)
 	if err != nil {
 		return nil, nil, err
@@ -121,6 +132,18 @@ func (n *Node) handleDirectInvite(from string, invite *DirectInvite) {
 	if err != nil {
 		n.log("failed to decrypt direct invite from %s: %v", invite.FromSignPub, err)
 		return
+	}
+	if payload.SenderCertChain != nil {
+		masterPub, _, err := VerifyCertChain(payload.SenderCertChain, payload.RoomID, invite.FromSignPub, time.Now().UnixMilli(), nil)
+		if err != nil {
+			n.log("rejecting direct invite with invalid cert chain from %s: %v", invite.FromSignPub, err)
+			return
+		}
+		if payload.SenderMasterPub != "" && payload.SenderMasterPub != masterPub {
+			n.log("rejecting direct invite with mismatched master pub from %s", invite.FromSignPub)
+			return
+		}
+		payload.SenderMasterPub = masterPub
 	}
 	if n.Hooks.OnDirectInvite != nil {
 		n.Hooks.OnDirectInvite(invite, payload)

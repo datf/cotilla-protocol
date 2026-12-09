@@ -31,10 +31,12 @@ type CallPeerState struct {
 }
 
 type dmScope struct {
-	RoomID   string
-	PeerAddr string
-	RoomKey  RoomKey
-	ledger   *messageLedger
+	RoomID          string
+	PeerAddr        string
+	PeerMasterPub   string
+	AdmittedMasters map[string]bool
+	RoomKey         RoomKey
+	ledger          *messageLedger
 }
 
 type callSession struct {
@@ -50,6 +52,12 @@ type callSession struct {
 
 // RegisterDMScope registers a 2-peer DM cryptographic scope for scoped A/V calls and SFrame keys.
 func (n *Node) RegisterDMScope(roomID, peerAddr string, key RoomKey) error {
+	return n.RegisterDMScopeWithMaster(roomID, peerAddr, "", key)
+}
+
+// RegisterDMScopeWithMaster registers a 1:1 DM scope optionally bound to the remote peer's MasterPub
+// so all verified devices of both Master identities can participate in the DM and its calls.
+func (n *Node) RegisterDMScopeWithMaster(roomID, peerAddr, peerMasterPub string, key RoomKey) error {
 	if roomID == "" || peerAddr == "" || peerAddr == n.Address() {
 		return errors.New("cotilla: invalid DM scope parameters")
 	}
@@ -57,20 +65,98 @@ func (n *Node) RegisterDMScope(roomID, peerAddr string, key RoomKey) error {
 	if n.dmScopes == nil {
 		n.dmScopes = make(map[string]*dmScope)
 	}
+	admitted := make(map[string]bool)
+	if peerMasterPub != "" {
+		admitted[peerMasterPub] = true
+	}
+	if n.masterID != nil {
+		admitted[n.masterID.Address()] = true
+	}
 	if existing, ok := n.dmScopes[roomID]; ok && existing.PeerAddr == peerAddr && existing.RoomKey == key {
 		if existing.ledger == nil {
 			existing.ledger = newMessageLedger()
 		}
+		if peerMasterPub != "" {
+			existing.PeerMasterPub = peerMasterPub
+		}
+		if len(admitted) > 0 {
+			if existing.AdmittedMasters == nil {
+				existing.AdmittedMasters = make(map[string]bool)
+			}
+			for m := range admitted {
+				existing.AdmittedMasters[m] = true
+			}
+		}
 	} else {
 		n.dmScopes[roomID] = &dmScope{
-			RoomID:   roomID,
-			PeerAddr: peerAddr,
-			RoomKey:  key,
-			ledger:   newMessageLedger(),
+			RoomID:          roomID,
+			PeerAddr:        peerAddr,
+			PeerMasterPub:   peerMasterPub,
+			AdmittedMasters: admitted,
+			RoomKey:         key,
+			ledger:          newMessageLedger(),
 		}
 	}
 	n.mu.Unlock()
 	return nil
+}
+
+// isAuthorizedDMPeerLocked reports whether addr (a transport/session address or MasterPub)
+// is authorized to participate in dm.
+func (n *Node) isAuthorizedDMPeerLocked(dm *dmScope, addr string) bool {
+	if dm == nil || addr == "" {
+		return false
+	}
+	if dm.PeerAddr == addr {
+		return true
+	}
+	if len(dm.AdmittedMasters) == 0 {
+		return false
+	}
+	if dm.AdmittedMasters[addr] {
+		return true
+	}
+	for _, ch := range n.channels {
+		if m := ch.sessionToMaster[addr]; m != "" && dm.AdmittedMasters[m] {
+			return true
+		}
+		if sess := ch.sessionByTransport[addr]; sess != "" {
+			if m := ch.sessionToMaster[sess]; m != "" && dm.AdmittedMasters[m] {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// dmTargetTransportsLocked returns all currently known overlay transport addresses for the
+// DM partner (supporting multi-device MasterPub fanout), always including fallbackAddr.
+func (n *Node) dmTargetTransportsLocked(dm *dmScope, fallbackAddr string) []string {
+	seen := make(map[string]bool)
+	var out []string
+	add := func(tp string) {
+		if tp == "" || tp == n.Address() || seen[tp] {
+			return
+		}
+		seen[tp] = true
+		out = append(out, tp)
+	}
+	add(fallbackAddr)
+	if dm != nil {
+		add(dm.PeerAddr)
+		if dm.PeerMasterPub != "" {
+			for _, ch := range n.channels {
+				for sess, master := range ch.sessionToMaster {
+					if master == dm.PeerMasterPub {
+						if tp := ch.transportBySession[sess]; tp != "" {
+							add(tp)
+						}
+					}
+				}
+			}
+		}
+	}
+	return out
 }
 
 // UnregisterDMScope closes any active call in roomID and deletes DM call key state.
@@ -162,7 +248,7 @@ func (n *Node) buildScopeSFrameBundleLocked(scopeID string, forceDM bool) (*SFra
 	if ch.mlsGroup == nil || ch.currentEpoch == 0 {
 		openPeers = n.collectOpenRoomPeersLocked(scopeID)
 	}
-	bundle, err := buildChannelSFrameBundle(ch, n.Address(), openPeers)
+	bundle, err := buildChannelSFrameBundle(ch, ch.sessionAddress(n.ID), openPeers)
 	return bundle, false, err
 }
 
@@ -214,8 +300,14 @@ func (n *Node) JoinCall(scopeID string, isDM bool, opts CallOptions) (*SFrameKey
 
 func (n *Node) prepopulateCallPeersLocked(scopeID string, isDM bool) map[string]*CallPeerState {
 	peers := make(map[string]*CallPeerState)
+	selfAddr := n.Address()
+	if !isDM {
+		if ch := n.channelLocked(scopeID); ch != nil {
+			selfAddr = ch.sessionAddress(n.ID)
+		}
+	}
 	for addr, st := range n.callRoster[scopeID] {
-		if addr == n.Address() || st == nil {
+		if addr == selfAddr || addr == n.Address() || st == nil {
 			continue
 		}
 		if !isDM {
@@ -306,23 +398,28 @@ func (n *Node) sealCallControlLocked(scopeID string, isDM bool, payload *CallPre
 	if err != nil {
 		return nil, nil, nil, err
 	}
+	signer := n.ID
+	if !isDM && ch != nil {
+		signer = ch.sessionIdentity(n.ID)
+	}
+	authorPub := signer.Address()
 	raw, err := json.Marshal(payload)
 	if err != nil {
 		return nil, nil, nil, err
 	}
 	now := time.Now().UnixMilli()
-	aad := CanonicalCallControlAAD(scopeID, n.Address(), epochID, now, isDM)
+	aad := CanonicalCallControlAAD(scopeID, authorPub, epochID, now, isDM)
 	nonce, ct, err := EncryptRoomPayload(encKey, raw, aad)
 	if err != nil {
 		return nil, nil, nil, err
 	}
 	nonceHex := hex.EncodeToString(nonce)
 	ctHex := hex.EncodeToString(ct)
-	sig := hex.EncodeToString(n.ID.Sign(CanonicalCallControl(scopeID, n.Address(), nonceHex, ctHex, epochID, now, isDM)))
+	sig := hex.EncodeToString(signer.Sign(CanonicalCallControl(scopeID, authorPub, nonceHex, ctHex, epochID, now, isDM)))
 
 	cf := &CallControlFrame{
 		ScopeID:    scopeID,
-		AuthorPub:  n.Address(),
+		AuthorPub:  authorPub,
 		EpochID:    epochID,
 		IsDM:       isDM,
 		Timestamp:  now,
@@ -350,19 +447,30 @@ func (n *Node) resolveCallControlScopeLocked(scopeID string, isDM bool) (RoomKey
 }
 
 func (n *Node) collectCallTargetsLocked(ch *ChannelState, scopeID string) []string {
+	selfSess := ch.sessionAddress(n.ID)
 	targetSet := make(map[string]struct{})
+	addSession := func(sp string) {
+		if sp == "" || sp == selfSess || sp == n.Address() || ch.evictedPeers[sp] > 0 {
+			return
+		}
+		tp := ch.transportBySession[sp]
+		if tp == "" {
+			tp = sp
+		}
+		if tp != n.Address() {
+			targetSet[tp] = struct{}{}
+		}
+	}
 	if ch.mlsGroup != nil && ch.mlsGroup.Tree != nil {
 		for i := 0; i < ch.mlsGroup.Tree.NumLeaves; i++ {
 			lf := ch.mlsGroup.Tree.Nodes[2*i]
-			if lf != nil && !lf.Blank && lf.SignPubHex != "" && lf.SignPubHex != n.Address() && ch.evictedPeers[lf.SignPubHex] == 0 {
-				targetSet[lf.SignPubHex] = struct{}{}
+			if lf != nil && !lf.Blank && lf.SignPubHex != "" {
+				addSession(lf.SignPubHex)
 			}
 		}
 	} else {
 		for p := range n.channelPeers[scopeID] {
-			if p != "" && p != n.Address() && ch.evictedPeers[p] == 0 {
-				targetSet[p] = struct{}{}
-			}
+			addSession(p)
 		}
 		if len(targetSet) == 0 && ch.creatorPub == "" && ch.channelInvite == nil {
 			for _, p := range n.overlay.ActivePeers() {
@@ -390,8 +498,6 @@ func (n *Node) dispatchCallControl(cf *CallControlFrame, ch *ChannelState, isDM 
 		return
 	}
 	if ch != nil {
-		for _, target := range targets {
-			_ = n.sendGroupPacket(ch, target, PortCallCtrl, cf)
-		}
+		_ = n.sendGroupPacket(ch, BroadcastAddr, PortCallCtrl, cf)
 	}
 }

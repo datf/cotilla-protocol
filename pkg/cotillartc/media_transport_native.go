@@ -116,6 +116,12 @@ func (t *CallMediaTransport) UpdateSFrameBundle(bundle *cot.SFrameKeyBundle, gra
 		return errors.New("cotillartc: invalid SFrame bundle")
 	}
 	t.mu.Lock()
+	if bundle.Sender.Address != "" {
+		if t.scopeSelf == nil {
+			t.scopeSelf = make(map[string]string)
+		}
+		t.scopeSelf[bundle.ScopeID] = bundle.Sender.Address
+	}
 	sc, err := t.getOrCreateScopeLocked(bundle.ScopeID)
 	t.mu.Unlock()
 	if err != nil {

@@ -685,7 +685,18 @@
 
       if (wasm.setOnMemberEvicted) {
         wasm.setOnMemberEvicted((evictedPeer, evictor, reason, epochID) => {
-          const selfEvicted = !!(this.me && evictedPeer === this.me.address);
+          const selfSess = this.roomID && wasm.channelSessionAddress ? wasm.channelSessionAddress(this.roomID) : "";
+          let selfMaster = "";
+          if (wasm.getActiveAccount) {
+            try { selfMaster = JSON.parse(wasm.getActiveAccount())?.master_pub || ""; } catch {}
+          }
+          const selfEvicted = !!(
+            evictedPeer && (
+              (this.me && evictedPeer === this.me.address) ||
+              (selfSess && evictedPeer === selfSess) ||
+              (selfMaster && evictedPeer === selfMaster)
+            )
+          );
           if (selfEvicted) {
             this.isEvicted = true;
             // Self-eviction revokes group call access immediately, leaving unrelated 1:1 DM calls untouched.
@@ -766,6 +777,7 @@
         wasm.setOnChannelDiscovered((channelID, peer) => {
           if ((!channelID || channelID === this.roomID) && this.me && peer !== this.me.address) {
             this.peers.add(peer);
+            this._syncConnectedOverlayPeers();
             if (this.overlayPeers.has(peer)) {
               this.directPeers.add(peer);
             }
@@ -1153,11 +1165,12 @@
       }
 
       if (wasm.activeCallPeers) {
+        const selfAddr = this._callSelfAddr(scopeID, !!isDM);
         const roster = parseCotillaJSON(wasm.activeCallPeers(scopeID)) || [];
         for (const p of roster) {
-          if (!p || !p.address || (this.me && p.address === this.me.address)) continue;
+          if (!p || !p.address || (selfAddr && p.address === selfAddr)) continue;
           call.peers.set(p.address, p);
-          if (this.me && this.me.address < p.address && !this._hasCallPeer(scopeID, p.address)) {
+          if (selfAddr && selfAddr < p.address && !this._hasCallPeer(scopeID, p.address)) {
             this._initiateCallOffer(scopeID, p.address).catch((err) => {
               console.warn("call offer init error", err);
             });
@@ -1544,10 +1557,39 @@
       }
     }
 
+    _syncConnectedOverlayPeers() {
+      const wasm = this._wasm();
+      if (!wasm || !wasm.connectedPeers) return;
+      try {
+        const list = parseCotillaJSON(wasm.connectedPeers());
+        if (Array.isArray(list)) {
+          for (const addr of list) {
+            if (addr && (!this.me || addr !== this.me.address)) {
+              this.overlayPeers.add(addr);
+              if (this.peers.has(addr)) {
+                this.directPeers.add(addr);
+              }
+            }
+          }
+        }
+      } catch {}
+    }
+
+    _callSelfAddr(scopeID, isDM) {
+      if (!isDM && scopeID) {
+        try {
+          const sess = this._wasm()?.channelSessionAddress?.(scopeID);
+          if (sess) return sess;
+        } catch {}
+      }
+      return this.me ? this.me.address : "";
+    }
+
     _handleCallPresence(scopeID, isDM, from, payload) {
       this._emit("callPresence", { scopeID, isDM, from, payload });
       const call = this.activeCalls.get(scopeID);
-      if (!call || !from || (this.me && from === this.me.address) || !payload) {
+      const selfAddr = this._callSelfAddr(scopeID, isDM);
+      if (!call || !from || (selfAddr && from === selfAddr) || !payload) {
         return;
       }
       if (payload.action === "leave") {
@@ -1557,7 +1599,7 @@
         return;
       }
       call.peers.set(from, payload);
-      if (this.me && this.me.address < from && !this._hasCallPeer(scopeID, from)) {
+      if (selfAddr && selfAddr < from && !this._hasCallPeer(scopeID, from)) {
         this._initiateCallOffer(scopeID, from).catch((err) => {
           console.warn("call offer error for", from, err);
         });
@@ -1565,7 +1607,11 @@
     }
 
     async _handleCallSignal(sig) {
-      if (!sig || !sig.scope_id || !sig.from || (this.me && sig.from === this.me.address)) {
+      if (!sig || !sig.scope_id || !sig.from) {
+        return;
+      }
+      const selfAddr = this._callSelfAddr(sig.scope_id, !!sig.is_dm);
+      if (selfAddr && sig.from === selfAddr) {
         return;
       }
       const scopeID = sig.scope_id;
