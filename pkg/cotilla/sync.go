@@ -339,12 +339,11 @@ func (n *Node) handleSyncRes(from string, res *SyncResponse) {
 	ch.syncLastRespAt = time.Now()
 	ch.syncMutex.Unlock()
 
-	n.mu.RLock()
-	epochBefore := ch.currentEpoch
-	n.mu.RUnlock()
-
+	advanced := false
 	for _, c := range res.Commits {
-		n.handleEpochCommitInternal(from, c, n.Cfg.MessageTTL)
+		if n.handleEpochCommitInternal(from, c, n.Cfg.MessageTTL) {
+			advanced = true
+		}
 	}
 	if res.Snapshot != nil {
 		n.mu.Lock()
@@ -369,12 +368,7 @@ func (n *Node) handleSyncRes(from string, res *SyncResponse) {
 		n.handleAttachMeta(from, meta)
 	}
 
-	if len(res.Commits) > 0 {
-		n.mu.RLock()
-		epochAfter := ch.currentEpoch
-		n.mu.RUnlock()
-		if epochAfter > epochBefore {
-			go func() { _, _ = n.RequestCatchUpNextBatchForChannel(ch.RoomID) }()
-		}
+	if advanced {
+		n.startBG(func() { _, _ = n.RequestCatchUpNextBatchForChannel(ch.RoomID) })
 	}
 }

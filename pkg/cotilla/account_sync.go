@@ -712,8 +712,9 @@ func (n *Node) RevokeDevice(deviceSignPub, reason string) (*DeviceRevocation, er
 	acctCopy := cloneStoredAccount(ctrl.account)
 	ctrl.mu.Unlock()
 
-	if raw, err := json.Marshal(migrateCmd); err == nil {
-		_, _ = n.SendBinaryMessage(oldSyncRoomID, raw)
+	migrateRaw, marshalErr := json.Marshal(migrateCmd)
+	if marshalErr == nil {
+		_, _ = n.SendBinaryMessage(oldSyncRoomID, migrateRaw)
 	}
 
 	n.mu.Lock()
@@ -724,9 +725,19 @@ func (n *Node) RevokeDevice(deviceSignPub, reason string) (*DeviceRevocation, er
 	}
 	n.mu.Unlock()
 
-	// Clean up old sync channel after a brief grace flush so siblings finish receiving migrateCmd (ISS-2.4).
+	// Re-broadcast migrateCmd briefly after the eviction commit propagates, then clean up old sync channel (ISS-2.4).
 	n.startBG(func() {
-		t := time.NewTimer(500 * time.Millisecond)
+		if marshalErr == nil {
+			retryTimer := time.NewTimer(150 * time.Millisecond)
+			select {
+			case <-n.supervisorStop:
+				retryTimer.Stop()
+				return
+			case <-retryTimer.C:
+				_, _ = n.SendBinaryMessage(oldSyncRoomID, migrateRaw)
+			}
+		}
+		t := time.NewTimer(850 * time.Millisecond)
 		defer t.Stop()
 		select {
 		case <-n.supervisorStop:

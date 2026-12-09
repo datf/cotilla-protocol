@@ -428,18 +428,18 @@ func (n *Node) handleEpochCommit(from string, commit *EpochCommit) {
 	n.handleEpochCommitInternal(from, commit, n.Cfg.ReplayWindow)
 }
 
-func (n *Node) handleEpochCommitInternal(from string, commit *EpochCommit, maxSkew time.Duration) {
+func (n *Node) handleEpochCommitInternal(from string, commit *EpochCommit, maxSkew time.Duration) bool {
 	if commit == nil || commit.Evictor == "" || commit.Signature == "" || !withinWindow(commit.Timestamp, maxSkew) {
-		return
+		return false
 	}
 	if !Verify(commit.Evictor, CanonicalEpochCommitFromCommit(commit), commit.Signature) {
-		return
+		return false
 	}
 	n.mu.RLock()
 	ch := n.channelLocked(commit.RoomID)
 	if ch == nil || ch.IsAppDist || ch.Kind == ChannelPublic || commit.RoomID != ch.RoomID {
 		n.mu.RUnlock()
-		return
+		return false
 	}
 	evicted := ch.evictedPeers[commit.Evictor] > 0
 	if evMaster := ch.sessionToMaster[commit.Evictor]; evMaster != "" && ch.evictedMasters[evMaster] > 0 {
@@ -456,7 +456,7 @@ func (n *Node) handleEpochCommitInternal(from string, commit *EpochCommit, maxSk
 	n.mu.RUnlock()
 
 	if evicted || (joinedEpoch > 0 && !admitted) {
-		return
+		return false
 	}
 	isSelfEvicted := commit.EvictedPeer == selfSess || (selfMaster != "" && commit.EvictedMaster == selfMaster)
 	if !isSelfEvicted {
@@ -469,14 +469,13 @@ func (n *Node) handleEpochCommitInternal(from string, commit *EpochCommit, maxSk
 	}
 	if isSelfEvicted {
 		n.handleSelfEvictionCommit(ch, commit)
-		return
+		return false
 	}
 	if commit.MLSWelcome != nil && ((joinedEpoch == 0 && (commit.AddedPeer == "" || commit.AddedPeer == selfSess)) ||
 		(commit.AddedPeer == selfSess && commit.EpochID > currentEpoch)) {
-		n.handleWelcomeCommit(from, ch, commit)
-		return
+		return n.handleWelcomeCommit(from, ch, commit)
 	}
-	n.handleMemberCommit(ch, commit)
+	return n.handleMemberCommit(ch, commit)
 }
 
 func (n *Node) handleSelfEvictionCommit(ch *ChannelState, commit *EpochCommit) {
@@ -525,7 +524,7 @@ func (n *Node) handleSelfEvictionCommit(ch *ChannelState, commit *EpochCommit) {
 	}
 }
 
-func (n *Node) handleWelcomeCommit(from string, ch *ChannelState, commit *EpochCommit) {
+func (n *Node) handleWelcomeCommit(from string, ch *ChannelState, commit *EpochCommit) bool {
 	n.mu.RLock()
 	authorized := n.isAuthorizedCommitterLocked(ch, commit)
 	sess := ch.sessionIdentity(n.ID)
@@ -535,15 +534,15 @@ func (n *Node) handleWelcomeCommit(from string, ch *ChannelState, commit *EpochC
 	}
 	n.mu.RUnlock()
 	if !authorized || commit.MLSWelcome.GroupID != ch.RoomID {
-		return
+		return false
 	}
 	grp, err := NewMLSGroupFromWelcome(sess, commit.MLSWelcome, initPriv)
 	if err != nil || grp.GroupID != ch.RoomID {
-		return
+		return false
 	}
 	drained, ok := n.installWelcomeGroup(ch, grp, commit)
 	if !ok {
-		return
+		return false
 	}
 	n.notifyCallEpochTransition(ch.RoomID, "")
 	if n.Hooks.OnEpochCommit != nil {
@@ -571,6 +570,7 @@ func (n *Node) handleWelcomeCommit(from string, ch *ChannelState, commit *EpochC
 	}
 	n.triggerCatchUpForChannel(ch.RoomID)
 	go n.checkPendingAdmissionsInChannel(ch.RoomID)
+	return true
 }
 
 func (n *Node) installWelcomeGroup(ch *ChannelState, grp *MLSGroup, commit *EpochCommit) ([]*EpochCommit, bool) {
@@ -617,9 +617,9 @@ func (n *Node) installWelcomeGroup(ch *ChannelState, grp *MLSGroup, commit *Epoc
 	return drained, true
 }
 
-func (n *Node) handleMemberCommit(ch *ChannelState, commit *EpochCommit) {
+func (n *Node) handleMemberCommit(ch *ChannelState, commit *EpochCommit) bool {
 	if commit.MLSCommit == nil {
-		return
+		return false
 	}
 	n.mu.Lock()
 	if ch.joinedEpoch == 0 && commit.EpochID > 1 {
@@ -628,11 +628,11 @@ func (n *Node) handleMemberCommit(ch *ChannelState, commit *EpochCommit) {
 		}
 		n.mu.Unlock()
 		n.triggerCatchUpForChannel(ch.RoomID)
-		return
+		return false
 	}
 	if commit.EpochID <= ch.currentEpoch && ch.currentEpoch > 0 {
 		n.mu.Unlock()
-		return
+		return false
 	}
 	if commit.EpochID > ch.currentEpoch+1 {
 		if len(ch.pendingCommits) < maxPendingCommitsPerCh {
@@ -640,11 +640,11 @@ func (n *Node) handleMemberCommit(ch *ChannelState, commit *EpochCommit) {
 		}
 		n.mu.Unlock()
 		n.triggerCatchUpForChannel(ch.RoomID)
-		return
+		return false
 	}
 	if err := n.applyMLSCommitLocked(ch, commit); err != nil {
 		n.mu.Unlock()
-		return
+		return false
 	}
 	drained := n.drainPendingCommitsLocked(ch)
 	newEpoch := ch.currentEpoch
@@ -690,6 +690,7 @@ func (n *Node) handleMemberCommit(ch *ChannelState, commit *EpochCommit) {
 		}
 	}
 	go n.checkPendingAdmissionsInChannel(ch.RoomID)
+	return true
 }
 
 func (n *Node) drainPendingCommitsLocked(ch *ChannelState) []*EpochCommit {

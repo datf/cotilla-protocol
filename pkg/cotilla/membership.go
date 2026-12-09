@@ -198,8 +198,21 @@ func (n *Node) sendPeerInfoTo(ch *ChannelState, target string) {
 }
 
 func (n *Node) sendBootstrapGroupPacket(ch *ChannelState, to string, port Port, body any) error {
-	ttl := n.Cfg.GroupTTL(ch.Kind)
-	pkt, err := NewGroupPacket(n.ID, to, ch.ChannelHash, 0, ch.BootstrapKey, port, ttl, body)
+	if ch == nil {
+		return nil
+	}
+	n.mu.RLock()
+	if n.channels[ch.RoomID] != ch {
+		n.mu.RUnlock()
+		return nil
+	}
+	kind := ch.Kind
+	chHash := ch.ChannelHash
+	bootstrapKey := ch.BootstrapKey
+	n.mu.RUnlock()
+
+	ttl := n.Cfg.GroupTTL(kind)
+	pkt, err := NewGroupPacket(n.ID, to, chHash, 0, bootstrapKey, port, ttl, body)
 	if err != nil {
 		return err
 	}
