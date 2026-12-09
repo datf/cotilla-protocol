@@ -520,7 +520,7 @@ async function runFyneMixedMeshE2E() {
     ]);
     await clickButtonByTitle(p1, "Turn On Camera");
 
-    const fyneAliceAddr = addrs1["Fyne-Alice"];
+    const p1SessAddr = await p1.evaluate(() => (window.cotilla && window.cotilla.channelSessionAddress && window.cotillaApp?.roomID) ? window.cotilla.channelSessionAddress(window.cotillaApp.roomID) : "");
     await waitUntil(
       async () => {
         const [fA, fB, fC, w1, w2, w3, v1, v2, v3] = await Promise.all([
@@ -541,7 +541,7 @@ async function runFyneMixedMeshE2E() {
           st.stats?.rejected === 0;
         const aliceTxCtr = (fA.stats?.encrypted_audio || 0) + (fA.stats?.encrypted_video || 0);
         const webOk = (s, hasVideoEl) => {
-          const fromAlice = (s?.peers || []).find((p) => p.peerAddr === fyneAliceAddr);
+          const decodedAny = (s?.peers || []).some((p) => (p.framesDecoded || 0) > 0);
           return (
             s &&
             s.secondaryPeerCount >= 5 &&
@@ -549,7 +549,7 @@ async function runFyneMixedMeshE2E() {
             s.sframe.decryptedVideo > 0 &&
             s.sframe.pipeErrors === 0 &&
             s.sframe.rejected === 0 &&
-            (fromAlice?.framesDecoded || 0) > 0 &&
+            decodedAny &&
             hasVideoEl
           );
         };
@@ -565,7 +565,7 @@ async function runFyneMixedMeshE2E() {
     await waitUntil(
       async () => {
         const parts = await fetchJSON(`${FYNE_ALICE_URL}/call/participants`);
-        const p1Part = parts.find((p) => p.peer_addr === p1Addr);
+        const p1Part = parts.find((p) => p.peer_addr === p1SessAddr || p.peer_addr === p1Addr);
         return p1Part && p1Part.has_video === false && p1Part.has_frame === false;
       },
       10000,

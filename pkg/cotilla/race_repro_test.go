@@ -172,8 +172,9 @@ func TestRepro_DuplicateWelcomeDoesNotRegressEpochOrOverwriteKey(t *testing.T) {
 	// Capture Bob's Welcome commit from Alice's commit history.
 	alice.mu.RLock()
 	var welcomeCommit *EpochCommit
+	bobSess := bob.ChannelSessionAddress(roomID)
 	for _, c := range alice.channels[roomID].commitHistory {
-		if c.AddedPeer == bob.Address() && c.MLSWelcome != nil {
+		if c.AddedPeer == bobSess && c.MLSWelcome != nil {
 			welcomeCommit = c
 			break
 		}

@@ -2,15 +2,17 @@ package cotilla
 
 // ChannelInvite represents a cryptographically signed invitation to join a channel.
 type ChannelInvite struct {
-	RoomID       string         `json:"room_id"`
-	InviterPub   string         `json:"inviter_pub"`
-	InviteePub   string         `json:"invitee_pub,omitempty"`
-	RoomKey      string         `json:"room_key,omitempty"`
-	RoomKeyHash  string         `json:"room_key_hash,omitempty"`
-	EpochID      int64          `json:"epoch_id"`
-	ExpiresAt    int64          `json:"expires_at"`
-	Signature    string         `json:"signature"`
-	ParentInvite *ChannelInvite `json:"parent_invite,omitempty"`
+	RoomID           string           `json:"room_id"`
+	InviterPub       string           `json:"inviter_pub"`
+	InviterMasterPub string           `json:"inviter_master_pub,omitempty"`
+	InviteePub       string           `json:"invitee_pub,omitempty"`
+	RoomKey          string           `json:"room_key,omitempty"`
+	RoomKeyHash      string           `json:"room_key_hash,omitempty"`
+	EpochID          int64            `json:"epoch_id"`
+	ExpiresAt        int64            `json:"expires_at"`
+	GroupProps       *GroupProperties `json:"group_props,omitempty"`
+	Signature        string           `json:"signature"`
+	ParentInvite     *ChannelInvite   `json:"parent_invite,omitempty"`
 }
 
 // KeyCommitment returns the canonical SHA-256 key commitment for this invite.
@@ -42,13 +44,16 @@ func (inv *ChannelInvite) Redacted() *ChannelInvite {
 
 // PeerInfoFrame announces a peer's credentials, invite provenance, and MLS KeyPackage.
 type PeerInfoFrame struct {
-	RoomID     string         `json:"room_id,omitempty"`
-	SignPub    string         `json:"sign_pub"`
-	EncPub     string         `json:"enc_pub"`
-	Timestamp  int64          `json:"timestamp"`
-	Signature  string         `json:"signature"`
-	Invite     *ChannelInvite `json:"invite,omitempty"`
-	KeyPackage *KeyPackage    `json:"key_package,omitempty"`
+	RoomID       string             `json:"room_id,omitempty"`
+	SignPub      string             `json:"sign_pub"`
+	EncPub       string             `json:"enc_pub"`
+	TransportPub string             `json:"transport_pub,omitempty"`
+	TransportEnc string             `json:"transport_enc,omitempty"`
+	CertChain    *IdentityCertChain `json:"cert_chain,omitempty"`
+	Timestamp    int64              `json:"timestamp"`
+	Signature    string             `json:"signature"`
+	Invite       *ChannelInvite     `json:"invite,omitempty"`
+	KeyPackage   *KeyPackage        `json:"key_package,omitempty"`
 }
 
 // RootIntroFrame informs an arriving node of active anchor nodes and gateway encryption key.
@@ -74,6 +79,8 @@ type EpochCommit struct {
 	Evictor         string         `json:"evictor"`
 	EvictorEncPub   string         `json:"evictor_enc_pub,omitempty"`
 	EvictedPeer     string         `json:"evicted_peer,omitempty"`
+	EvictedMaster   string         `json:"evicted_master,omitempty"`
+	EvictedPeers    []string       `json:"evicted_peers,omitempty"`
 	AddedPeer       string         `json:"added_peer,omitempty"`
 	Reason          string         `json:"reason,omitempty"`
 	MLSCommit       *MLSCommit     `json:"mls_commit,omitempty"`
@@ -106,11 +113,13 @@ type DirectInvite struct {
 
 // InvitePayload is the decrypted body of a DirectInvite.
 type InvitePayload struct {
-	Type      string `json:"type"` // "dm" | "breakout"
-	RoomID    string `json:"room_id"`
-	RoomKey   string `json:"room_key"`
-	Title     string `json:"title,omitempty"`
-	CreatedAt int64  `json:"created_at"`
+	Type            string             `json:"type"` // "dm" | "breakout"
+	RoomID          string             `json:"room_id"`
+	RoomKey         string             `json:"room_key"`
+	Title           string             `json:"title,omitempty"`
+	SenderMasterPub string             `json:"sender_master_pub,omitempty"`
+	SenderCertChain *IdentityCertChain `json:"sender_cert_chain,omitempty"`
+	CreatedAt       int64              `json:"created_at"`
 }
 
 // InviteResponse conveys accept/decline status for a DirectInvite.
@@ -158,6 +167,7 @@ type CallSignalPayload struct {
 	Kind    string `json:"kind"`    // "offer" | "answer" | "candidate" | "bye"
 	Payload string `json:"payload"` // Raw SDP or serialized ICE candidate JSON
 	From    string `json:"from,omitempty"`
+	FromSig string `json:"from_sig,omitempty"` // Session-key signature binding transportSender -> From
 }
 
 // CallSignalFrame wraps a pairwise Noise_IK-encrypted secondary WebRTC signal.
@@ -194,17 +204,30 @@ type AppManifestResponse struct {
 // SyncRequest asks connected peers for missing envelopes after joining or reconnecting.
 type SyncRequest struct {
 	RoomID        string   `json:"room_id,omitempty"`
+	SessionPub    string   `json:"session_pub,omitempty"`
 	LastSeenMsgID string   `json:"last_seen_msg_id,omitempty"`
 	KnownIDs      []string `json:"known_ids,omitempty"`
 	CurrentEpoch  int64    `json:"current_epoch,omitempty"`
 }
 
-// SyncResponse returns missing envelopes, attachment offers, and MLS epoch commits.
+// GroupMembershipSnapshot carries authenticated master/device membership, properties, and profiles in Welcome and SyncResponse.
+type GroupMembershipSnapshot struct {
+	AdmittedMasters map[string]int64             `json:"admitted_masters,omitempty"`
+	EvictedMasters  map[string]int64             `json:"evicted_masters,omitempty"`
+	InviterMasters  map[string]string            `json:"inviter_masters,omitempty"`
+	RevokedDevices  map[string]*DeviceRevocation `json:"revoked_devices,omitempty"`
+	GroupProps      *GroupProperties             `json:"group_props,omitempty"`
+	Profiles        []*UserProfile               `json:"profiles,omitempty"`
+}
+
+// SyncResponse returns missing envelopes, attachment offers, MLS epoch commits, and group state snapshot.
 type SyncResponse struct {
-	RoomID    string            `json:"room_id,omitempty"`
-	Envelopes []*Envelope       `json:"envelopes"`
-	Offers    []*AttachmentMeta `json:"offers,omitempty"`
-	Commits   []*EpochCommit    `json:"commits,omitempty"`
+	RoomID       string                   `json:"room_id,omitempty"`
+	Envelopes    []*Envelope              `json:"envelopes"`
+	BinaryFrames []*BinaryMessageFrame    `json:"binary_frames,omitempty"`
+	Offers       []*AttachmentMeta        `json:"offers,omitempty"`
+	Commits      []*EpochCommit           `json:"commits,omitempty"`
+	Snapshot     *GroupMembershipSnapshot `json:"snapshot,omitempty"`
 }
 
 // AttachmentMeta announces an encrypted file attachment.

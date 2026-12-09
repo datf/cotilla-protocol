@@ -400,8 +400,9 @@ func TestChannelInvite_SignedProvenanceAndExpiry(t *testing.T) {
 	if err != nil {
 		t.Fatalf("create channel invite failed: %v", err)
 	}
-	if inv.InviterPub != alice.Address() {
-		t.Fatalf("invite author mismatch: got %s, expected %s", inv.InviterPub, alice.Address())
+	aliceSess := alice.ChannelSessionAddress(roomID)
+	if inv.InviterPub != aliceSess {
+		t.Fatalf("invite author mismatch: got %s, expected %s", inv.InviterPub, aliceSess)
 	}
 
 	// Bob verifies Alice's invite: must succeed
@@ -411,7 +412,7 @@ func TestChannelInvite_SignedProvenanceAndExpiry(t *testing.T) {
 
 	// Provenance tracking: Bob records who invited Charlie
 	bob.peerInviters[charlie.Address()] = inv.InviterPub
-	if bob.InvitedBy(charlie.Address()) != alice.Address() {
+	if bob.InvitedBy(charlie.Address()) != aliceSess {
 		t.Fatalf("expected charlie to be invited by alice, got %s", bob.InvitedBy(charlie.Address()))
 	}
 

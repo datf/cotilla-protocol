@@ -260,16 +260,17 @@ func (n *Node) EditChannelMessage(channelID, targetMsgID, newText string) (*Enve
 		n.mu.RUnlock()
 		return nil, fmt.Errorf("cotilla: not joined to channel %s", channelID)
 	}
-	if ch.evictedPeers[n.Address()] > 0 {
+	if n.isSelfEvictedLocked(ch) {
 		n.mu.RUnlock()
 		return nil, errors.New("cotilla: evicted peer cannot edit messages")
 	}
+	sess := ch.sessionIdentity(n.ID)
 	rec, ok := ch.ledger.records[targetMsgID]
 	if !ok {
 		n.mu.RUnlock()
 		return nil, errors.New("cotilla: target message not found")
 	}
-	if rec.AuthorPubKey != n.Address() {
+	if rec.AuthorPubKey != sess.Address() {
 		n.mu.RUnlock()
 		return nil, errors.New("cotilla: cannot edit another peer's message")
 	}
@@ -286,7 +287,7 @@ func (n *Node) EditChannelMessage(channelID, targetMsgID, newText string) (*Enve
 	if err != nil {
 		return nil, err
 	}
-	env, err := NewEnvelopeWithEpoch(n.ID, roomID, key, epoch, plain)
+	env, err := NewEnvelopeWithEpoch(sess, roomID, key, epoch, plain)
 	if err != nil {
 		return nil, err
 	}
@@ -319,16 +320,17 @@ func (n *Node) DeleteChannelMessage(channelID, targetMsgID string) (*Envelope, e
 		n.mu.RUnlock()
 		return nil, fmt.Errorf("cotilla: not joined to channel %s", channelID)
 	}
-	if ch.evictedPeers[n.Address()] > 0 {
+	if n.isSelfEvictedLocked(ch) {
 		n.mu.RUnlock()
 		return nil, errors.New("cotilla: evicted peer cannot delete messages")
 	}
+	sess := ch.sessionIdentity(n.ID)
 	rec, ok := ch.ledger.records[targetMsgID]
 	if !ok {
 		n.mu.RUnlock()
 		return nil, errors.New("cotilla: target message not found")
 	}
-	if rec.AuthorPubKey != n.Address() {
+	if rec.AuthorPubKey != sess.Address() {
 		n.mu.RUnlock()
 		return nil, errors.New("cotilla: cannot delete another peer's message")
 	}
@@ -345,7 +347,7 @@ func (n *Node) DeleteChannelMessage(channelID, targetMsgID string) (*Envelope, e
 	if err != nil {
 		return nil, err
 	}
-	env, err := NewEnvelopeWithEpoch(n.ID, roomID, key, epoch, plain)
+	env, err := NewEnvelopeWithEpoch(sess, roomID, key, epoch, plain)
 	if err != nil {
 		return nil, err
 	}
@@ -365,11 +367,12 @@ func (n *Node) DeleteChannelMessage(channelID, targetMsgID string) (*Envelope, e
 func (n *Node) SendDMMessage(peerAddr, roomID, text string) (*Envelope, error) {
 	n.mu.RLock()
 	dm := n.dmScopes[roomID]
-	if dm == nil || dm.PeerAddr != peerAddr {
+	if dm == nil || !n.isAuthorizedDMPeerLocked(dm, peerAddr) {
 		n.mu.RUnlock()
 		return nil, errors.New("cotilla: DM scope not registered")
 	}
 	key := dm.RoomKey
+	targets := n.dmTargetTransportsLocked(dm, peerAddr)
 	n.mu.RUnlock()
 
 	chat := ChatPayload{Type: ChatTypeMessage, Text: text}
@@ -385,8 +388,17 @@ func (n *Node) SendDMMessage(peerAddr, roomID, text string) (*Envelope, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := n.SendViaRelay(peerAddr, "dm", raw); err != nil {
-		return nil, err
+	var lastErr error
+	sent := false
+	for _, tgt := range targets {
+		if err := n.SendViaRelay(tgt, "dm", raw); err == nil {
+			sent = true
+		} else {
+			lastErr = err
+		}
+	}
+	if !sent && lastErr != nil {
+		return nil, lastErr
 	}
 
 	n.mu.Lock()
@@ -404,7 +416,7 @@ func (n *Node) EditDMMessage(peerAddr, roomID, targetMsgID, newText string) (*En
 	}
 	n.mu.RLock()
 	dm := n.dmScopes[roomID]
-	if dm == nil || dm.PeerAddr != peerAddr || dm.ledger == nil {
+	if dm == nil || !n.isAuthorizedDMPeerLocked(dm, peerAddr) || dm.ledger == nil {
 		n.mu.RUnlock()
 		return nil, errors.New("cotilla: DM scope not registered")
 	}
@@ -456,7 +468,7 @@ func (n *Node) DeleteDMMessage(peerAddr, roomID, targetMsgID string) (*Envelope,
 	}
 	n.mu.RLock()
 	dm := n.dmScopes[roomID]
-	if dm == nil || dm.PeerAddr != peerAddr || dm.ledger == nil {
+	if dm == nil || !n.isAuthorizedDMPeerLocked(dm, peerAddr) || dm.ledger == nil {
 		n.mu.RUnlock()
 		return nil, errors.New("cotilla: DM scope not registered")
 	}
@@ -510,7 +522,7 @@ func (n *Node) ProcessDMEnvelope(from string, payload []byte) (*Envelope, ChatPa
 	}
 	n.mu.RLock()
 	dm := n.dmScopes[env.RoomID]
-	if dm == nil || dm.PeerAddr != from {
+	if dm == nil || !n.isAuthorizedDMPeerLocked(dm, from) {
 		n.mu.RUnlock()
 		return nil, ChatPayload{}, false
 	}
@@ -529,7 +541,7 @@ func (n *Node) ProcessDMEnvelope(from string, payload []byte) (*Envelope, ChatPa
 
 	n.mu.Lock()
 	cur := n.dmScopes[roomID]
-	if cur == nil || cur.PeerAddr != from {
+	if cur == nil || !n.isAuthorizedDMPeerLocked(cur, from) {
 		n.mu.Unlock()
 		return nil, ChatPayload{}, false
 	}

@@ -63,11 +63,7 @@ func (n *Node) joinAppDistLocked(roomID string, key RoomKey, cfg AppBootstrapCon
 	n.mu.Lock()
 	ch := n.channels[roomID]
 	if ch == nil {
-		myKp := n.myKeyPackage
-		if myKp == nil {
-			myKp, _ = NewKeyPackage(n.ID)
-		}
-		ch = newChannelState(roomID, key, ChannelPublic, myKp, n.Cfg)
+		ch = n.newChannelStateLocked(roomID, key, ChannelPublic, GroupTypeBinary)
 		n.channels[roomID] = ch
 		n.channelsByHash[ch.ChannelHash] = ch
 	}
@@ -106,11 +102,7 @@ func (n *Node) RegisterAppBundle(roomID string, key RoomKey, manifest *AppManife
 	n.mu.Lock()
 	ch := n.channels[roomID]
 	if ch == nil {
-		myKp := n.myKeyPackage
-		if myKp == nil {
-			myKp, _ = NewKeyPackage(n.ID)
-		}
-		ch = newChannelState(roomID, key, ChannelPublic, myKp, n.Cfg)
+		ch = n.newChannelStateLocked(roomID, key, ChannelPublic, GroupTypeBinary)
 		n.channels[roomID] = ch
 		n.channelsByHash[ch.ChannelHash] = ch
 	}

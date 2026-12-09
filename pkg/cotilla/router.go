@@ -117,7 +117,9 @@ func (n *Node) dispatchPort(from string, pkt *Packet, ch *ChannelState, port Por
 	case PortPeerRequest, PortPeerResponse, PortWebRTCSignal, PortRootIntro,
 		PortAnchorSolicit, PortHyParViewShuffle, PortGroupDiscover, PortLeave:
 		n.dispatchOverlayPort(from, pkt, ch, port, body)
-	case PortChat, PortGroupPeerInfo, PortEpochCommit, PortSyncReq, PortSyncRes:
+	case PortChat, PortGroupPeerInfo, PortEpochCommit, PortSyncReq, PortSyncRes,
+		PortGroupProps, PortUserProfile, PortAvatarReq, PortAvatarRes,
+		PortDeviceRevoke, PortClaimUpgrade, PortBinaryMsg, PortPairingReq:
 		n.dispatchChannelPort(from, pkt, ch, port, body)
 	case PortAttachMeta, PortChunkReq, PortChunkRes, PortAppInviteReq, PortAppManifestReq, PortAppManifestRes:
 		n.dispatchTransferPort(from, pkt, ch, port, body)
@@ -197,6 +199,46 @@ func (n *Node) dispatchChannelPort(from string, pkt *Packet, ch *ChannelState, p
 		var res SyncResponse
 		if json.Unmarshal(body, &res) == nil {
 			n.handleSyncRes(pkt.From, &res)
+		}
+	case PortGroupProps:
+		var gp GroupProperties
+		if json.Unmarshal(body, &gp) == nil {
+			n.handleGroupProps(ch, &gp)
+		}
+	case PortUserProfile:
+		var prof UserProfile
+		if json.Unmarshal(body, &prof) == nil {
+			n.handleUserProfile(ch, &prof)
+		}
+	case PortAvatarReq:
+		var req AvatarRequest
+		if json.Unmarshal(body, &req) == nil {
+			n.handleAvatarReq(ch, pkt.From, &req)
+		}
+	case PortAvatarRes:
+		var res AvatarResponse
+		if json.Unmarshal(body, &res) == nil {
+			n.handleAvatarRes(ch, &res)
+		}
+	case PortDeviceRevoke:
+		var rev DeviceRevocation
+		if json.Unmarshal(body, &rev) == nil {
+			n.handleDeviceRevoke(ch, &rev)
+		}
+	case PortClaimUpgrade:
+		var cu ClaimUpgradeFrame
+		if json.Unmarshal(body, &cu) == nil {
+			n.handleClaimUpgrade(ch, &cu)
+		}
+	case PortBinaryMsg:
+		var bm BinaryMessageFrame
+		if json.Unmarshal(body, &bm) == nil {
+			n.handleBinaryMsg(ch, &bm, n.Cfg.ReplayWindow)
+		}
+	case PortPairingReq:
+		var pr PairingRequest
+		if json.Unmarshal(body, &pr) == nil {
+			n.handlePairingReq(ch, &pr)
 		}
 	}
 }

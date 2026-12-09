@@ -67,6 +67,15 @@ func (n *Node) syncMemberJoinEpochsFromTreeLocked(ch *ChannelState) {
 		} else if ch.memberJoinEpoch[leaf.SignPubHex] == 0 {
 			ch.memberJoinEpoch[leaf.SignPubHex] = 1
 		}
+		if leaf.MasterPubHex != "" {
+			ch.sessionToMaster[leaf.SignPubHex] = leaf.MasterPubHex
+			if ch.admittedMasters[leaf.MasterPubHex] == 0 && ch.evictedMasters[leaf.MasterPubHex] == 0 {
+				ch.admittedMasters[leaf.MasterPubHex] = ch.memberJoinEpoch[leaf.SignPubHex]
+			}
+		}
+		if leaf.DevicePubHex != "" {
+			ch.sessionToDevice[leaf.SignPubHex] = leaf.DevicePubHex
+		}
 	}
 }
 
@@ -89,20 +98,38 @@ func (n *Node) InitChannelMLS(channelID string) error {
 		n.mu.Unlock()
 		return nil
 	}
+	sess := ch.sessionIdentity(n.ID)
+	sessAddr := sess.Address()
 	if ch.creatorPub == "" {
-		ch.creatorPub = n.Address()
-		ch.peerInviters[n.Address()] = n.Address()
+		ch.creatorPub = sessAddr
+		ch.peerInviters[sessAddr] = sessAddr
+	}
+	ch.transportBySession[sessAddr] = n.Address()
+	ch.sessionByTransport[n.Address()] = sessAddr
+	if n.masterID != nil {
+		ch.sessionToMaster[sessAddr] = n.masterID.Address()
+		ch.admittedMasters[n.masterID.Address()] = 1
+	}
+	if n.deviceID != nil && n.deviceID.ID != nil {
+		ch.sessionToDevice[sessAddr] = n.deviceID.ID.Address()
 	}
 	if ch.mlsGroup == nil {
-		grp, err := NewMLSGroup(ch.RoomID, n.ID)
+		grp, err := NewMLSGroup(ch.RoomID, sess)
 		if err != nil {
 			n.mu.Unlock()
 			return err
 		}
+		if n.masterID != nil {
+			devPub := ""
+			if n.deviceID != nil && n.deviceID.ID != nil {
+				devPub = n.deviceID.ID.Address()
+			}
+			grp.SetLeafIdentityMeta(0, n.masterID.Address(), devPub)
+		}
 		ch.mlsGroup = grp
 		ch.currentEpoch = 1
 		ch.joinedEpoch = 1
-		ch.memberJoinEpoch[n.Address()] = 1
+		ch.memberJoinEpoch[sessAddr] = 1
 		var key RoomKey
 		appKey := grp.ApplicationSecretBytes()
 		copy(key[:], appKey[:])
@@ -142,16 +169,29 @@ func (n *Node) sendPeerInfoTo(ch *ChannelState, target string) {
 		return
 	}
 	now := time.Now().UnixMilli()
-	sig := hex.EncodeToString(n.ID.Sign(CanonicalPeerInfo(n.Address(), n.ID.EncAddress(), now)))
 	n.mu.RLock()
+	sess := ch.sessionIdentity(n.ID)
+	sig := hex.EncodeToString(sess.Sign(CanonicalPeerInfo(sess.Address(), sess.EncAddress(), now)))
+	var certChain *IdentityCertChain
+	if n.masterID != nil && n.deviceID != nil && n.deviceID.Cert != nil {
+		if sc, err := n.deviceID.SignRoomSessionCert(ch.RoomID, sess, DefaultSessionCertTTL); err == nil {
+			certChain = (&IdentityCertChain{
+				DeviceCert:  n.deviceID.Cert,
+				SessionCert: sc,
+			}).Redacted()
+		}
+	}
 	pi := PeerInfoFrame{
-		RoomID:     ch.RoomID,
-		SignPub:    n.Address(),
-		EncPub:     n.ID.EncAddress(),
-		Timestamp:  now,
-		Signature:  sig,
-		Invite:     ch.channelInvite.Redacted(),
-		KeyPackage: ch.myKeyPackage,
+		RoomID:       ch.RoomID,
+		SignPub:      sess.Address(),
+		EncPub:       sess.EncAddress(),
+		TransportPub: n.Address(),
+		TransportEnc: n.ID.EncAddress(),
+		CertChain:    certChain,
+		Timestamp:    now,
+		Signature:    sig,
+		Invite:       ch.channelInvite.Redacted(),
+		KeyPackage:   ch.myKeyPackage,
 	}
 	n.mu.RUnlock()
 	_ = n.sendBootstrapGroupPacket(ch, target, PortGroupPeerInfo, &pi)
@@ -174,7 +214,15 @@ func (n *Node) handlePeerInfo(from string, pi *PeerInfoFrame) {
 	if !n.validatePeerInfo(pi) {
 		return
 	}
-	n.overlay.SetEncKey(pi.SignPub, pi.EncPub)
+	transportPub := pi.TransportPub
+	transportEnc := pi.TransportEnc
+	if transportPub == "" {
+		transportPub = pi.SignPub
+		transportEnc = pi.EncPub
+	}
+	if transportEnc != "" {
+		n.overlay.SetEncKey(transportPub, transportEnc)
+	}
 
 	targetRoom := pi.RoomID
 	if targetRoom == "" && pi.Invite != nil {
@@ -182,25 +230,70 @@ func (n *Node) handlePeerInfo(from string, pi *PeerInfoFrame) {
 	}
 	n.mu.RLock()
 	ch := n.channelLocked(targetRoom)
-	evicted := ch != nil && ch.evictedPeers[pi.SignPub] > 0
+	if ch == nil {
+		n.mu.RUnlock()
+		return
+	}
+	evicted := ch.evictedPeers[pi.SignPub] > 0
+	var revokedCopy map[string]*DeviceRevocation
+	if len(ch.revokedDevices) > 0 {
+		revokedCopy = make(map[string]*DeviceRevocation, len(ch.revokedDevices))
+		for k, v := range ch.revokedDevices {
+			revokedCopy[k] = v
+		}
+	}
 	n.mu.RUnlock()
 
-	if ch == nil || evicted {
+	if evicted {
 		return
 	}
-	if !n.verifyPeerInfoInvite(ch, pi) {
+
+	var masterPub, devicePub string
+	if pi.CertChain != nil {
+		var err error
+		masterPub, devicePub, err = VerifyCertChain(pi.CertChain, ch.RoomID, pi.SignPub, time.Now().UnixMilli(), revokedCopy)
+		if err != nil {
+			n.log("rejecting peer %s with invalid cert chain: %v", pi.SignPub, err)
+			return
+		}
+		n.mu.RLock()
+		masterEvicted := ch.evictedMasters[masterPub] > 0
+		n.mu.RUnlock()
+		if masterEvicted {
+			return
+		}
+	}
+
+	if !n.verifyPeerInfoInvite(ch, pi, masterPub) {
 		return
 	}
+
+	n.mu.Lock()
+	ch.transportBySession[pi.SignPub] = transportPub
+	ch.sessionByTransport[transportPub] = pi.SignPub
+	if masterPub != "" {
+		ch.sessionToMaster[pi.SignPub] = masterPub
+	}
+	if devicePub != "" {
+		ch.sessionToDevice[pi.SignPub] = devicePub
+	}
+	selfSess := ch.sessionAddress(n.ID)
+	n.mu.Unlock()
+
 	n.addChannelPeer(ch.RoomID, pi.SignPub)
-	n.overlay.MarkChannelPeer(pi.SignPub, ch.ChannelHash)
-	if n.Hooks.OnChannelDiscovered != nil {
-		n.Hooks.OnChannelDiscovered(ch.RoomID, pi.SignPub)
+	n.overlay.MarkChannelPeer(transportPub, ch.ChannelHash)
+	if n.Hooks.OnChannelDiscovered != nil && transportPub != "" {
+		n.Hooks.OnChannelDiscovered(ch.RoomID, transportPub)
 	}
 	n.recordPeerKeyPackage(ch, pi)
-	if pi.SignPub != n.Address() && !n.shouldSkipDial(pi.SignPub) {
-		desc := PeerDescriptor{SignPub: pi.SignPub, EncPub: pi.EncPub, ChannelHashes: []uint32{ch.ChannelHash}}
+	if transportPub != n.Address() && !n.shouldSkipDial(transportPub) {
+		desc := PeerDescriptor{SignPub: transportPub, EncPub: transportEnc, ChannelHashes: []uint32{ch.ChannelHash}}
 		n.overlay.AddPassive(desc)
-		n.dialCandidates([]PeerDescriptor{desc})
+		if n.overlay.ChannelPeerCount(ch.ChannelHash) < n.Cfg.GroupTargetPeers(ch.Kind) {
+			n.dialPriorityCandidate(desc)
+		} else {
+			n.dialCandidates([]PeerDescriptor{desc})
+		}
 	}
 
 	inviter := ""
@@ -208,10 +301,10 @@ func (n *Node) handlePeerInfo(from string, pi *PeerInfoFrame) {
 		inviter = pi.Invite.InviterPub
 	}
 	n.mu.RLock()
-	needWelcomeSync := ch.Kind == ChannelPrivate && !ch.IsAppDist && ch.channelInvite != nil && ch.joinedEpoch == 0
-	canAdmit := ch.joinedEpoch > 0 || ch.mlsGroup != nil || inviter != ""
+	needWelcomeSync := ch.Kind == ChannelPrivate && !ch.IsAppDist && (ch.channelInvite != nil || n.masterID != nil) && ch.joinedEpoch == 0
+	canAdmit := ch.joinedEpoch > 0 || ch.mlsGroup != nil || inviter != "" || (masterPub != "" && ch.admittedMasters[masterPub] > 0)
 	n.mu.RUnlock()
-	if needWelcomeSync && pi.SignPub != n.Address() {
+	if needWelcomeSync && pi.SignPub != selfSess {
 		n.triggerCatchUpForChannel(ch.RoomID)
 	}
 	if canAdmit {
@@ -233,7 +326,20 @@ func (n *Node) validatePeerInfo(pi *PeerInfoFrame) bool {
 	return true
 }
 
-func (n *Node) verifyPeerInfoInvite(ch *ChannelState, pi *PeerInfoFrame) bool {
+func (n *Node) verifyPeerInfoInvite(ch *ChannelState, pi *PeerInfoFrame, masterPub string) bool {
+	if masterPub != "" {
+		n.mu.RLock()
+		evicted := ch.evictedMasters[masterPub] > 0
+		admittedMaster := ch.admittedMasters[masterPub] > 0
+		n.mu.RUnlock()
+		if evicted {
+			return false
+		}
+		if admittedMaster {
+			// Returning claimed user or 2nd paired device: auto-admit without requiring a fresh human invite!
+			return true
+		}
+	}
 	if pi.Invite == nil {
 		return true
 	}
@@ -243,12 +349,24 @@ func (n *Node) verifyPeerInfoInvite(ch *ChannelState, pi *PeerInfoFrame) bool {
 	if already {
 		return true
 	}
-	if err := n.verifyChannelInviteForChannelAndPeer(ch.RoomID, pi.Invite, pi.SignPub); err != nil {
+	if err := n.verifyChannelInviteForChannelAndPeer(ch.RoomID, pi.Invite, pi.SignPub, pi.TransportPub); err != nil {
 		n.log("rejecting peer %s with invalid invite: %v", pi.SignPub, err)
 		return false
 	}
 	n.mu.Lock()
 	recordInviteProvenanceLocked(ch, pi.Invite, pi.SignPub)
+	if masterPub != "" {
+		if ch.admittedMasters[masterPub] == 0 {
+			ep := ch.currentEpoch
+			if ep == 0 {
+				ep = 1
+			}
+			ch.admittedMasters[masterPub] = ep
+		}
+		if pi.Invite.InviterMasterPub != "" {
+			ch.inviterMasters[masterPub] = pi.Invite.InviterMasterPub
+		}
+	}
 	n.mu.Unlock()
 	return true
 }
@@ -309,37 +427,46 @@ func (n *Node) CreateChannelInviteForChannel(channelID string, ttl time.Duration
 		n.mu.Unlock()
 		return nil, fmt.Errorf("cotilla: not joined to channel %s", channelID)
 	}
-	if ch.evictedPeers[n.Address()] > 0 {
+	if n.isSelfEvictedLocked(ch) {
 		n.mu.Unlock()
 		return nil, errors.New("cotilla: evicted peer cannot create channel invites")
 	}
+	sessAddr := ch.sessionAddress(n.ID)
 	isGenesis := ch.creatorPub == "" && len(ch.peerInviters) == 0 && ch.channelInvite == nil
-	if !isGenesis && !n.isAdmittedMemberLocked(ch, n.Address()) {
+	if !isGenesis && !n.isAdmittedMemberLocked(ch, sessAddr) {
 		n.mu.Unlock()
 		return nil, errors.New("cotilla: unadmitted peer cannot create channel invites")
 	}
 	inv := n.signInviteLocked(ch, targetInvitee, expiresAt)
 	if ch.creatorPub == "" && ch.channelInvite == nil {
-		ch.creatorPub = n.Address()
-		ch.peerInviters[n.Address()] = n.Address()
+		ch.creatorPub = sessAddr
+		ch.peerInviters[sessAddr] = sessAddr
 	}
 	n.mu.Unlock()
 	return inv, nil
 }
 
 func (n *Node) signInviteLocked(ch *ChannelState, targetInvitee string, expiresAt int64) *ChannelInvite {
+	sess := ch.sessionIdentity(n.ID)
+	sessAddr := sess.Address()
 	keyHash := InviteKeyCommitment(ch.BootstrapKey.String())
-	canonical := CanonicalChannelInviteWithInvitee(ch.RoomID, n.Address(), targetInvitee, keyHash, ch.currentEpoch, expiresAt)
+	canonical := CanonicalChannelInviteWithInvitee(ch.RoomID, sessAddr, targetInvitee, keyHash, ch.currentEpoch, expiresAt)
+	invMaster := ""
+	if n.masterID != nil {
+		invMaster = n.masterID.Address()
+	}
 	return &ChannelInvite{
-		RoomID:       ch.RoomID,
-		InviterPub:   n.Address(),
-		InviteePub:   targetInvitee,
-		RoomKey:      ch.BootstrapKey.String(),
-		RoomKeyHash:  keyHash,
-		EpochID:      ch.currentEpoch,
-		ExpiresAt:    expiresAt,
-		Signature:    hex.EncodeToString(n.ID.Sign(canonical)),
-		ParentInvite: ch.channelInvite,
+		RoomID:           ch.RoomID,
+		InviterPub:       sessAddr,
+		InviterMasterPub: invMaster,
+		InviteePub:       targetInvitee,
+		RoomKey:          ch.BootstrapKey.String(),
+		RoomKeyHash:      keyHash,
+		EpochID:          ch.currentEpoch,
+		ExpiresAt:        expiresAt,
+		GroupProps:       ch.groupProps.Clone(),
+		Signature:        hex.EncodeToString(sess.Sign(canonical)),
+		ParentInvite:     ch.channelInvite,
 	}
 }
 
@@ -355,7 +482,7 @@ func (n *Node) VerifyChannelInvite(inv *ChannelInvite) error {
 	return n.verifyChannelInviteForChannelAndPeer(roomID, inv, "")
 }
 
-func (n *Node) verifyChannelInviteForChannelAndPeer(channelID string, inv *ChannelInvite, peerAddr string) error {
+func (n *Node) verifyChannelInviteForChannelAndPeer(channelID string, inv *ChannelInvite, peerAddrs ...string) error {
 	if inv == nil {
 		return errors.New("cotilla: nil channel invite")
 	}
@@ -365,15 +492,28 @@ func (n *Node) verifyChannelInviteForChannelAndPeer(channelID string, inv *Chann
 	if ch == nil {
 		return fmt.Errorf("cotilla: not joined to channel %s", channelID)
 	}
-	return n.verifyChannelInviteLocked(ch, inv, peerAddr)
+	return n.verifyChannelInviteLocked(ch, inv, peerAddrs...)
 }
 
-func (n *Node) verifyChannelInviteLocked(ch *ChannelState, inv *ChannelInvite, peerAddr string) error {
+func (n *Node) verifyChannelInviteLocked(ch *ChannelState, inv *ChannelInvite, peerAddrs ...string) error {
 	if inv.RoomID != ch.RoomID {
 		return fmt.Errorf("cotilla: channel invite room mismatch (%s vs %s)", inv.RoomID, ch.RoomID)
 	}
-	if peerAddr != "" && inv.InviteePub != "" && inv.InviteePub != peerAddr {
-		return fmt.Errorf("cotilla: channel invite targeted at %s, not %s", inv.InviteePub, peerAddr)
+	if inv.InviteePub != "" {
+		hasAny := false
+		matched := false
+		for _, a := range peerAddrs {
+			if a != "" {
+				hasAny = true
+				if a == inv.InviteePub {
+					matched = true
+					break
+				}
+			}
+		}
+		if hasAny && !matched {
+			return fmt.Errorf("cotilla: channel invite targeted at %s", inv.InviteePub)
+		}
 	}
 	rootCommit := inv.KeyCommitment()
 	if rootCommit == "" {
@@ -385,7 +525,7 @@ func (n *Node) verifyChannelInviteLocked(ch *ChannelState, inv *ChannelInvite, p
 		if err := n.verifyInviteLinkLocked(ch, curr, rootCommit, now, depth); err != nil {
 			return err
 		}
-		if n.isAdmittedMemberLocked(ch, curr.InviterPub) {
+		if n.isAdmittedMemberLocked(ch, curr.InviterPub) || (curr.InviterMasterPub != "" && ch.admittedMasters[curr.InviterMasterPub] > 0) {
 			foundAdmitted = true
 		}
 	}
@@ -404,6 +544,12 @@ func (n *Node) verifyInviteLinkLocked(ch *ChannelState, curr *ChannelInvite, roo
 	}
 	if ch.evictedPeers[curr.InviterPub] > 0 {
 		return fmt.Errorf("cotilla: inviter %s has been evicted", curr.InviterPub)
+	}
+	if curr.InviterMasterPub != "" && ch.evictedMasters[curr.InviterMasterPub] > 0 {
+		return fmt.Errorf("cotilla: inviter master %s has been evicted", curr.InviterMasterPub)
+	}
+	if invMaster := ch.sessionToMaster[curr.InviterPub]; invMaster != "" && ch.evictedMasters[invMaster] > 0 {
+		return fmt.Errorf("cotilla: inviter master %s has been evicted", invMaster)
 	}
 	if curr.ParentInvite != nil && curr.ParentInvite.InviteePub != "" && curr.ParentInvite.InviteePub != curr.InviterPub {
 		return errors.New("cotilla: parent invite invitee mismatch")
@@ -450,7 +596,13 @@ func (n *Node) ChannelInvite() *ChannelInvite {
 func (n *Node) InvitedBy(peerAddr string) string {
 	n.mu.RLock()
 	defer n.mu.RUnlock()
-	return n.peerInviters[peerAddr]
+	if v := n.peerInviters[peerAddr]; v != "" {
+		return v
+	}
+	if sess := n.sessionByTransport[peerAddr]; sess != "" {
+		return n.peerInviters[sess]
+	}
+	return ""
 }
 
 // IsAdmittedMember reports whether addr is admitted in the primary channel.
@@ -460,20 +612,50 @@ func (n *Node) IsAdmittedMember(addr string) bool {
 	return n.isAdmittedMemberLocked(n.ChannelState, addr)
 }
 
+func (n *Node) resolveSessionAddrLocked(ch *ChannelState, addr string) string {
+	if ch == nil || addr == "" {
+		return addr
+	}
+	if addr == n.Address() {
+		return ch.sessionAddress(n.ID)
+	}
+	if sess := ch.sessionByTransport[addr]; sess != "" {
+		return sess
+	}
+	return addr
+}
+
 func (n *Node) isAdmittedMemberLocked(ch *ChannelState, addr string) bool {
-	if ch == nil || addr == "" || ch.evictedPeers[addr] > 0 {
+	if ch == nil || addr == "" {
+		return false
+	}
+	sess := n.resolveSessionAddrLocked(ch, addr)
+	if ch.evictedPeers[addr] > 0 || ch.evictedPeers[sess] > 0 || ch.evictedMasters[addr] > 0 {
+		return false
+	}
+	if master := ch.sessionToMaster[sess]; master != "" && ch.evictedMasters[master] > 0 {
+		return false
+	}
+	if dev := ch.sessionToDevice[sess]; dev != "" && ch.revokedDevices[dev] != nil {
 		return false
 	}
 	if ch.Kind == ChannelPublic || ch.IsAppDist {
 		return true
 	}
-	if ch.mlsGroup != nil && ch.mlsGroup.FindLeafByAddress(addr) != -1 {
+	if ch.admittedMasters[addr] > 0 {
 		return true
 	}
+	if master := ch.sessionToMaster[sess]; master != "" && ch.admittedMasters[master] > 0 {
+		return true
+	}
+	if ch.mlsGroup != nil && ch.mlsGroup.FindLeafByAddress(sess) != -1 {
+		return true
+	}
+	selfSess := ch.sessionAddress(n.ID)
 	if ch.creatorPub != "" || len(ch.peerInviters) > 0 || ch.channelInvite != nil || ch.currentEpoch > 0 {
-		return addr == ch.creatorPub || ch.peerInviters[addr] != "" ||
-			(ch.channelInvite != nil && ch.channelInvite.InviterPub == addr) ||
-			(addr == n.Address() && ch.channelInvite != nil)
+		return sess == ch.creatorPub || ch.peerInviters[sess] != "" ||
+			(ch.channelInvite != nil && ch.channelInvite.InviterPub == sess) ||
+			(sess == selfSess && ch.channelInvite != nil)
 	}
 	return true
 }
@@ -481,12 +663,25 @@ func (n *Node) isAdmittedMemberLocked(ch *ChannelState, addr string) bool {
 // IsPeerEvicted reports whether addr has been evicted from the primary channel.
 func (n *Node) IsPeerEvicted(addr string) bool { return n.IsPeerEvictedInChannel(n.RoomID, addr) }
 
-// IsPeerEvictedInChannel reports whether addr has been evicted from channelID.
+// IsPeerEvictedInChannel reports whether addr (session, transport, or master) has been evicted from channelID.
 func (n *Node) IsPeerEvictedInChannel(channelID, addr string) bool {
 	n.mu.RLock()
 	defer n.mu.RUnlock()
 	ch := n.channelLocked(channelID)
-	return ch != nil && ch.evictedPeers[addr] > 0
+	if ch == nil || addr == "" {
+		return false
+	}
+	if ch.evictedPeers[addr] > 0 || ch.evictedMasters[addr] > 0 {
+		return true
+	}
+	sess := n.resolveSessionAddrLocked(ch, addr)
+	if ch.evictedPeers[sess] > 0 {
+		return true
+	}
+	if master := ch.sessionToMaster[sess]; master != "" && ch.evictedMasters[master] > 0 {
+		return true
+	}
+	return false
 }
 
 // CurrentEpoch returns the primary room's current epoch counter.
@@ -525,15 +720,21 @@ func (n *Node) JoinedEpoch() int64 {
 func (n *Node) MemberJoinEpoch(addr string) int64 {
 	n.mu.RLock()
 	defer n.mu.RUnlock()
-	return n.memberJoinEpoch[addr]
+	if ep := n.memberJoinEpoch[addr]; ep > 0 {
+		return ep
+	}
+	sess := n.resolveSessionAddrLocked(n.ChannelState, addr)
+	return n.memberJoinEpoch[sess]
 }
 
 func (n *Node) ensureMLSGroupLocked(ch *ChannelState) error {
 	if ch.mlsGroup != nil {
 		return nil
 	}
+	sess := ch.sessionIdentity(n.ID)
+	sessAddr := sess.Address()
 	isGenesis := ch.creatorPub == "" && len(ch.peerInviters) == 0 && ch.channelInvite == nil && ch.currentEpoch == 0
-	if ch.evictedPeers[n.Address()] > 0 || (!isGenesis && !n.isAdmittedMemberLocked(ch, n.Address())) {
+	if n.isSelfEvictedLocked(ch) || (!isGenesis && !n.isAdmittedMemberLocked(ch, sessAddr)) {
 		return errors.New("cotilla: unadmitted or evicted peer cannot initialize MLS group")
 	}
 	allAddrs, peerKeys := n.collectGenesisLeavesLocked(ch)
@@ -546,7 +747,7 @@ func (n *Node) ensureMLSGroupLocked(ch *ChannelState) error {
 		GroupID:       ch.RoomID,
 		Epoch:         uint64(ch.currentEpoch),
 		MyLeafIndex:   myLeafIdx,
-		LocalIdentity: n.ID,
+		LocalIdentity: sess,
 		Tree:          tree,
 		InitSecret:    initSecret,
 	}
@@ -554,24 +755,38 @@ func (n *Node) ensureMLSGroupLocked(ch *ChannelState) error {
 }
 
 func (n *Node) collectGenesisLeavesLocked(ch *ChannelState) ([]string, map[string][32]byte) {
+	sess := ch.sessionIdentity(n.ID)
+	sessAddr := sess.Address()
 	encKeys := n.overlay.EncKeysSnapshot()
-	peerKeys := make(map[string][32]byte, 1+len(encKeys))
+	peerKeys := make(map[string][32]byte, 1+len(ch.peerKeyPackages)+len(encKeys))
 	if ch.myKeyPackage != nil && ch.myKeyPackage.InitPriv != nil {
-		peerKeys[n.Address()] = ch.myKeyPackage.InitKey
+		peerKeys[sessAddr] = ch.myKeyPackage.InitKey
 	} else {
-		peerKeys[n.Address()] = n.ID.EncPub
+		peerKeys[sessAddr] = sess.EncPub
 	}
-	allAddrs := []string{n.Address()}
-	for peerAddr, encHex := range encKeys {
-		if peerAddr == n.Address() || ch.evictedPeers[peerAddr] > 0 || !n.isAdmittedMemberLocked(ch, peerAddr) {
+	allAddrs := []string{sessAddr}
+	seen := map[string]bool{sessAddr: true}
+	for peerAddr, kp := range ch.peerKeyPackages {
+		if seen[peerAddr] || ch.evictedPeers[peerAddr] > 0 || !n.isAdmittedMemberLocked(ch, peerAddr) {
 			continue
 		}
-		if kp := ch.peerKeyPackages[peerAddr]; kp != nil && kp.Verify() && kp.SignPub == peerAddr {
+		if kp != nil && kp.Verify() && kp.SignPub == peerAddr {
 			peerKeys[peerAddr] = kp.InitKey
 			allAddrs = append(allAddrs, peerAddr)
-		} else if parsed, err := ParseEncPub(encHex); err == nil {
+			seen[peerAddr] = true
+		}
+	}
+	for peerAddr, encHex := range encKeys {
+		if seen[peerAddr] || peerAddr == n.Address() || ch.sessionByTransport[peerAddr] != "" {
+			continue
+		}
+		if ch.evictedPeers[peerAddr] > 0 || !n.isAdmittedMemberLocked(ch, peerAddr) {
+			continue
+		}
+		if parsed, err := ParseEncPub(encHex); err == nil {
 			peerKeys[peerAddr] = parsed
 			allAddrs = append(allAddrs, peerAddr)
+			seen[peerAddr] = true
 		}
 	}
 	sort.Strings(allAddrs)
@@ -579,6 +794,8 @@ func (n *Node) collectGenesisLeavesLocked(ch *ChannelState) ([]string, map[strin
 }
 
 func (n *Node) buildGenesisTreeLocked(ch *ChannelState, allAddrs []string, peerKeys map[string][32]byte) (*RatchetTree, int) {
+	sess := ch.sessionIdentity(n.ID)
+	sessAddr := sess.Address()
 	tree := NewRatchetTree(len(allAddrs))
 	myLeafIdx := -1
 	for idx, addr := range allAddrs {
@@ -586,11 +803,13 @@ func (n *Node) buildGenesisTreeLocked(ch *ChannelState, allAddrs []string, peerK
 		leaf.Blank = false
 		leaf.PublicKey = peerKeys[addr]
 		leaf.SignPubHex = addr
+		leaf.MasterPubHex = ch.sessionToMaster[addr]
+		leaf.DevicePubHex = ch.sessionToDevice[addr]
 		ch.admittedInitKeys[addr] = peerKeys[addr]
-		if addr == n.Address() {
+		if addr == sessAddr {
 			myLeafIdx = idx
-			leaf.Identity = n.ID
-			priv := n.ID.EncPriv
+			leaf.Identity = sess
+			priv := sess.EncPriv
 			if ch.myKeyPackage != nil && ch.myKeyPackage.InitPriv != nil {
 				priv = *ch.myKeyPackage.InitPriv
 			}

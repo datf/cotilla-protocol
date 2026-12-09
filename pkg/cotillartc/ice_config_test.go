@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -49,12 +50,19 @@ func TestNewWithOptions_SinglePortUDPMux(t *testing.T) {
 	}
 	trA.Close()
 
-	// Pick a high test port and verify ICEUDPMux opens and releases it on Close.
+	// Pick an available local UDP port and verify ICEUDPMux opens and releases it on Close.
+	probe, err := net.ListenUDP("udp", &net.UDPAddr{Port: 0})
+	if err != nil {
+		t.Fatalf("probe free UDP port: %v", err)
+	}
+	testPort := probe.LocalAddr().(*net.UDPAddr).Port
+	_ = probe.Close()
+
 	trMux, err := NewWithOptions("peer-mux", TransportOptions{
-		UDPPort: 49299,
+		UDPPort: testPort,
 	}, nil)
 	if err != nil {
-		t.Fatalf("NewWithOptions (UDPPort=49299): %v", err)
+		t.Fatalf("NewWithOptions (UDPPort=%d): %v", testPort, err)
 	}
 	if trMux.udpMux == nil || trMux.udpConn == nil {
 		trMux.Close()
@@ -64,10 +72,10 @@ func TestNewWithOptions_SinglePortUDPMux(t *testing.T) {
 
 	// Re-binding the same UDP port immediately after Close must succeed.
 	trMux2, err := NewWithOptions("peer-mux-2", TransportOptions{
-		UDPPort: 49299,
+		UDPPort: testPort,
 	}, nil)
 	if err != nil {
-		t.Fatalf("re-bind UDPPort=49299 after Close failed: %v", err)
+		t.Fatalf("re-bind UDPPort=%d after Close failed: %v", testPort, err)
 	}
 	trMux2.Close()
 }

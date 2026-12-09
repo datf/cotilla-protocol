@@ -242,6 +242,13 @@ func ComputeMLSCommitDigest(c *EpochCommit) string {
 		writeUint64BE(h, c.MLSCommit.Epoch)
 		writeUint64BE(h, uint64(int64(c.MLSCommit.CommitterLeaf)))
 		writeUint64BE(h, uint64(int64(c.MLSCommit.RemovedLeaf)))
+		if len(c.MLSCommit.RemovedLeaves) > 0 {
+			writeLenPrefixed(h, []byte("removed-leaves"))
+			writeUint64BE(h, uint64(len(c.MLSCommit.RemovedLeaves)))
+			for _, rl := range c.MLSCommit.RemovedLeaves {
+				writeUint64BE(h, uint64(int64(rl)))
+			}
+		}
 		if c.MLSCommit.AddedPackage != nil {
 			writeLenPrefixed(h, []byte("added-kp"))
 			writeLenPrefixed(h, []byte(c.MLSCommit.AddedPackage.SignPub))
@@ -287,7 +294,89 @@ func ComputeMLSCommitDigest(c *EpochCommit) string {
 		writeLenPrefixed(h, c.MLSWelcome.EncryptedGroupSecret.Ciphertext)
 		writeLenPrefixed(h, c.MLSWelcome.TreeHash[:])
 		writeLenPrefixed(h, c.MLSWelcome.ConfirmedTranscriptHash[:])
+		if c.MLSWelcome.Snapshot != nil {
+			writeLenPrefixed(h, []byte("snapshot-v1"))
+			writeLenPrefixed(h, []byte(computeSnapshotDigest(c.MLSWelcome.Snapshot)))
+		}
 		writeLenPrefixed(h, c.MLSWelcome.Signature)
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func computeSnapshotDigest(s *GroupMembershipSnapshot) string {
+	h := sha256.New()
+	if s == nil {
+		return hex.EncodeToString(h.Sum(nil))
+	}
+	writeMapInt64 := func(tag string, m map[string]int64) {
+		writeLenPrefixed(h, []byte(tag))
+		keys := make([]string, 0, len(m))
+		for k := range m {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		writeUint64BE(h, uint64(len(keys)))
+		for _, k := range keys {
+			writeLenPrefixed(h, []byte(k))
+			writeUint64BE(h, uint64(m[k]))
+		}
+	}
+	writeMapInt64("admitted", s.AdmittedMasters)
+	writeMapInt64("evicted", s.EvictedMasters)
+
+	writeLenPrefixed(h, []byte("inviters"))
+	invKeys := make([]string, 0, len(s.InviterMasters))
+	for k := range s.InviterMasters {
+		invKeys = append(invKeys, k)
+	}
+	sort.Strings(invKeys)
+	writeUint64BE(h, uint64(len(invKeys)))
+	for _, k := range invKeys {
+		writeLenPrefixed(h, []byte(k))
+		writeLenPrefixed(h, []byte(s.InviterMasters[k]))
+	}
+
+	writeLenPrefixed(h, []byte("revoked"))
+	revKeys := make([]string, 0, len(s.RevokedDevices))
+	for k := range s.RevokedDevices {
+		revKeys = append(revKeys, k)
+	}
+	sort.Strings(revKeys)
+	writeUint64BE(h, uint64(len(revKeys)))
+	for _, k := range revKeys {
+		writeLenPrefixed(h, []byte(k))
+		if r := s.RevokedDevices[k]; r != nil {
+			writeLenPrefixed(h, CanonicalDeviceRevocation(r))
+			writeLenPrefixed(h, []byte(r.Signature))
+		}
+	}
+
+	writeLenPrefixed(h, []byte("props"))
+	if s.GroupProps != nil {
+		writeLenPrefixed(h, CanonicalGroupProperties(s.GroupProps))
+		writeLenPrefixed(h, []byte(s.GroupProps.Signature))
+	}
+
+	writeLenPrefixed(h, []byte("profiles"))
+	profs := append([]*UserProfile(nil), s.Profiles...)
+	sort.Slice(profs, func(i, j int) bool {
+		if profs[i] == nil {
+			return false
+		}
+		if profs[j] == nil {
+			return true
+		}
+		if profs[i].MasterPub != profs[j].MasterPub {
+			return profs[i].MasterPub < profs[j].MasterPub
+		}
+		return profs[i].SessionPub < profs[j].SessionPub
+	})
+	writeUint64BE(h, uint64(len(profs)))
+	for _, p := range profs {
+		if p != nil {
+			writeLenPrefixed(h, CanonicalUserProfile(p))
+			writeLenPrefixed(h, []byte(p.Signature))
+		}
 	}
 	return hex.EncodeToString(h.Sum(nil))
 }

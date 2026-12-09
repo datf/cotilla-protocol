@@ -39,6 +39,14 @@ const (
 	PortAttachMeta    Port = "attach_meta"
 	PortChunkReq      Port = "chunk_req"
 	PortChunkRes      Port = "chunk_res"
+	PortGroupProps    Port = "group_props"
+	PortUserProfile   Port = "user_profile"
+	PortAvatarReq     Port = "avatar_req"
+	PortAvatarRes     Port = "avatar_res"
+	PortDeviceRevoke  Port = "device_revoke"
+	PortClaimUpgrade  Port = "claim_upgrade"
+	PortBinaryMsg     Port = "binary_msg"
+	PortPairingReq    Port = "pairing_req"
 
 	// Public App Seeder Group ports (always encrypted inside Packet.Payload with group PSK)
 	PortAppInviteReq   Port = "app_invite_req"

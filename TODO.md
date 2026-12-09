@@ -98,3 +98,13 @@ Currently, Cotilla implements a simplified TreeKEM core (`RatchetTree`, `MLSComm
 - **Switch Outer `Packet` & `SealedData` from JSON to Protocol Buffers (Protobuf):**
   - Currently, the Meshtastic-inspired routed `Packet` (`pkg/cotilla/packet.go`) and inner encrypted `SealedData` payloads are serialized with `encoding/json` for readability and rapid iteration while the protocol stabilizes.
   - Once the base mesh + HyParView + MLS protocol is fully completed, define a `.proto` schema (`proto/cotilla/v1/packet.proto`) and migrate `MarshalPacket` / `UnmarshalPacket` and inner `SealedData` payloads to binary Protobuf encoding (`google.golang.org/protobuf` or compact `vtprotobuf`) to eliminate base64 expansion of binary fields (`Payload`, `Signature`, chunk bytes, HPKE ciphertexts) and reduce wire overhead and WASM CPU cost.
+
+
+# Resonate (Cotilla Svelte Webapp) - Future Roadmap & TODOs
+
+## Pre-Join Call Presence & Pre-Call Peer Lists
+- [ ] **Pre-join Call Presence Across Late Room Joiners**:
+  - In `pkg/cotilla/calls.go`, `Node.callRoster` tracks active callers silently while unjoined, but `OnCallPresence` is gated behind `if sessJoined`.
+    - Enhance `pkg/cotilla` and `wasm/` to broadcast a light call presence announcement when new room peers are admitted so unjoined peers immediately know the call count `(n)` and active callers.
+      - Once available, re-introduce `Group Call (n)` with participant count in `Sidebar.svelte` and render a `CALL PEERS` list above `ROOM PEERS` prior to joining the call.
+
