@@ -255,8 +255,10 @@ jobs:
           done
 
           gpg --armor --export "$GPG_FPR" > repo/rpm/gpg.key
-          rpm --import repo/rpm/gpg.key
-          rpm --checksig repo/rpm/x86_64/*.rpm repo/rpm/aarch64/*.rpm
+          RPMDB=$(mktemp -d)
+          rpm --dbpath "$RPMDB" --import repo/rpm/gpg.key
+          rpm --dbpath "$RPMDB" --checksig repo/rpm/x86_64/*.rpm repo/rpm/aarch64/*.rpm
+          rm -rf "$RPMDB"
 
       - name: Build Arch Linux repo (arch)
         run: |
@@ -296,12 +298,20 @@ jobs:
             -v "$PWD/keys:/keys:ro" \
             alpine:3.21 sh -c '
               set -e
-              apk add --no-cache abuild apk-tools
+              apk add --no-cache abuild apk-tools python3
+              cp /work/datf@repos.datf.net.rsa.pub /etc/apk/keys/
               for arch in x86_64 aarch64; do
                 cd "/work/${arch}"
-                abuild-sign -k /keys/datf@repos.datf.net.rsa *.apk
-                apk index --allow-untrusted --rewrite-arch "${arch}" -o APKINDEX.tar.gz *.apk
+                for f in *.apk; do
+                  python3 -c "import sys, zlib; p=sys.argv[1]; r=open(p,\"rb\").read(); d=zlib.decompressobj(16+zlib.MAX_WBITS); d.decompress(r); assert d.unused_data; s=len(r)-len(d.unused_data); open(p+\".control.tar.gz\",\"wb\").write(r[:s]); open(p+\".data.tar.gz\",\"wb\").write(d.unused_data)" "$f"
+                  abuild-sign -k /keys/datf@repos.datf.net.rsa "${f}.control.tar.gz"
+                  cat "${f}.control.tar.gz" "${f}.data.tar.gz" > "${f}"
+                  rm -f "${f}.control.tar.gz" "${f}.data.tar.gz"
+                done
+                apk verify *.apk
+                apk index --rewrite-arch "${arch}" -o APKINDEX.tar.gz *.apk
                 abuild-sign -k /keys/datf@repos.datf.net.rsa APKINDEX.tar.gz
+                apk verify APKINDEX.tar.gz
               done
             '
 
