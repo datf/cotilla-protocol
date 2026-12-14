@@ -241,8 +241,9 @@ jobs:
           cat <<EOF > ~/.rpmmacros
           %_signature gpg
           %_gpg_name ${GPG_FPR}
+          %_gpg_digest_algo sha256
+          %_gpg_sign_cmd_extra_args --batch --pinentry-mode loopback
           %__gpg /usr/bin/gpg
-          %__gpg_sign_cmd %{__gpg} --batch --no-verbose --no-armor --no-secmem-warning --pinentry-mode loopback -u "%{_gpg_name}" -sbo %{__signature_filename} --digest-algo sha256 %{__plaintext_filename}
           EOF
 
           rpmsign --addsign repo/rpm/x86_64/*.rpm repo/rpm/aarch64/*.rpm
@@ -254,6 +255,8 @@ jobs:
           done
 
           gpg --armor --export "$GPG_FPR" > repo/rpm/gpg.key
+          rpm --import repo/rpm/gpg.key
+          rpm --checksig repo/rpm/x86_64/*.rpm repo/rpm/aarch64/*.rpm
 
       - name: Build Arch Linux repo (arch)
         run: |
