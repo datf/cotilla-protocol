@@ -304,8 +304,13 @@ jobs:
                 cd "/work/${arch}"
                 for f in *.apk; do
                   python3 -c "import sys, zlib; p=sys.argv[1]; r=open(p,\"rb\").read(); d=zlib.decompressobj(16+zlib.MAX_WBITS); d.decompress(r); assert d.unused_data; s=len(r)-len(d.unused_data); open(p+\".control.tar.gz\",\"wb\").write(r[:s]); open(p+\".data.tar.gz\",\"wb\").write(d.unused_data)" "$f"
+                  pkg_name=$(tar -xOzf "${f}.control.tar.gz" .PKGINFO | sed -n "s/^pkgname = //p")
+                  pkg_ver=$(tar -xOzf "${f}.control.tar.gz" .PKGINFO | sed -n "s/^pkgver = //p")
+                  test -n "$pkg_name" && test -n "$pkg_ver"
+                  target="${pkg_name}-${pkg_ver}.apk"
                   abuild-sign -k /keys/datf@repos.datf.net.rsa "${f}.control.tar.gz"
-                  cat "${f}.control.tar.gz" "${f}.data.tar.gz" > "${f}"
+                  cat "${f}.control.tar.gz" "${f}.data.tar.gz" > "${target}"
+                  [ "$f" = "$target" ] || rm -f "$f"
                   rm -f "${f}.control.tar.gz" "${f}.data.tar.gz"
                 done
                 apk verify *.apk
