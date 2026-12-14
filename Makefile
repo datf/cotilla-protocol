@@ -38,7 +38,7 @@ CLIB_EXT := so
 endif
 
 .PHONY: all init submodules wasm web clib server seeder node bins \
-	bootstrap bootstrap-singlefile bootstrap-svelte svelte-bundle svelte-build \
+	bootstrap bootstrap-singlefile bootstrap-svelte svelte-bundle svelte-build svelte-test \
 	fyne fyne-test \
 	release-bin release-wasm release-clib package \
 	fmt-check vet race test tests checks perf vendor vuln run tidy clean \
@@ -137,6 +137,11 @@ bootstrap-svelte: svelte-bundle cotilla-bootstrap/node_modules/.package-lock.jso
 ## svelte-build: build standard Svelte SPA using local dist/wasm/
 svelte-build: wasm svelte/node_modules/.modules.yaml
 	COTILLA_WASM_DIR="$(CURDIR)/$(WASM_DIST)" pnpm --prefix svelte run build
+
+## svelte-test: run Svelte typecheck and unit/store/live-server tests against local dist/wasm/
+svelte-test: server svelte-build
+	COTILLA_WASM_DIR="$(CURDIR)/$(WASM_DIST)" pnpm --prefix svelte check
+	COTILLA_WASM_DIR="$(CURDIR)/$(WASM_DIST)" pnpm --prefix svelte test
 
 FYNE_GOWORK := $(CURDIR)/tools/fyne.work
 
@@ -291,7 +296,7 @@ testbench-fyne:
 
 checks: fmt-check vuln vet
 
-tests: checks test perf race testbench
+tests: checks test perf race svelte-test testbench
 
 clean:
 	rm -rf $(DIST) bin bootstrap $(WEB_SRC)/cotilla.wasm $(WEB_SRC)/wasm_exec.js cotilla-bootstrap/dist cotilla-bootstrap/src/vendor cotilla-bootstrap/cotilla.wasm svelte/dist-singlefile svelte/static svelte/build
