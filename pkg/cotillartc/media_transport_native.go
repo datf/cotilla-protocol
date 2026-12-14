@@ -40,11 +40,17 @@ type callPeerConn struct {
 	pendingCands []webrtc.ICECandidateInit
 }
 
+type earlyICECand struct {
+	cand webrtc.ICECandidateInit
+	at   time.Time
+}
+
 type callMediaPlatform struct {
-	api     *webrtc.API
-	scopes  map[string]*callScopeState
-	peers   map[callPeerKey]*callPeerConn
-	peerOps map[callPeerKey]*sync.Mutex
+	api        *webrtc.API
+	scopes     map[string]*callScopeState
+	peers      map[callPeerKey]*callPeerConn
+	peerOps    map[callPeerKey]*sync.Mutex
+	earlyCands map[callPeerKey][]earlyICECand
 }
 
 func (t *CallMediaTransport) initCallPlatform() {
@@ -73,6 +79,7 @@ func (t *CallMediaTransport) initCallPlatform() {
 	se := newIsolatedSettingEngine()
 	t.api = webrtc.NewAPI(webrtc.WithMediaEngine(m), webrtc.WithSettingEngine(se))
 	t.scopes = make(map[string]*callScopeState)
+	t.earlyCands = make(map[callPeerKey][]earlyICECand)
 	t.peers = make(map[callPeerKey]*callPeerConn)
 	t.peerOps = make(map[callPeerKey]*sync.Mutex)
 }
@@ -276,6 +283,15 @@ func (t *CallMediaTransport) newCallPC(scopeID, peerAddr string) (*callPeerConn,
 
 	key := callPeerKey{ScopeID: scopeID, PeerAddr: peerAddr}
 	t.mu.Lock()
+	if early := t.earlyCands[key]; len(early) > 0 {
+		cutoff := time.Now().Add(-15 * time.Second)
+		for _, item := range early {
+			if !item.at.Before(cutoff) {
+				c.pendingCands = append(c.pendingCands, item.cand)
+			}
+		}
+		delete(t.earlyCands, key)
+	}
 	t.peers[key] = c
 	t.mu.Unlock()
 
@@ -298,6 +314,18 @@ func (t *CallMediaTransport) newCallPC(scopeID, peerAddr string) (*callPeerConn,
 			t.requestKeyFrame(scopeID, MediaKindVideo)
 			t.requestKeyFrame(scopeID, MediaKindScreen)
 		}
+		if state == webrtc.PeerConnectionStateFailed {
+			if selfAddr := t.selfForScope(scopeID); selfAddr != "" && selfAddr < peerAddr {
+				time.AfterFunc(1500*time.Millisecond, func() {
+					t.mu.Lock()
+					active := t.scopes[scopeID] != nil && t.peers[key] == nil
+					t.mu.Unlock()
+					if active {
+						t.HandlePresence(scopeID, peerAddr, &cot.CallPresencePayload{Action: "update"})
+					}
+				})
+			}
+		}
 		if cb != nil {
 			cb(scopeID, peerAddr, state)
 		}
@@ -305,7 +333,7 @@ func (t *CallMediaTransport) newCallPC(scopeID, peerAddr string) (*callPeerConn,
 
 	pc.OnTrack(func(track *webrtc.TrackRemote, receiver *webrtc.RTPReceiver) {
 		mediaKind := resolveInboundMediaKind(pc, track, receiver)
-		go t.readRemoteTrack(scopeID, peerAddr, sc, track, mediaKind, c.stopCh)
+		go t.readRemoteTrack(pc, scopeID, peerAddr, sc, track, mediaKind, c.stopCh)
 	})
 
 	return c, nil
@@ -369,15 +397,28 @@ func resolveInboundMediaKind(pc *webrtc.PeerConnection, track *webrtc.TrackRemot
 	}
 }
 
-func (t *CallMediaTransport) readRemoteTrack(scopeID, peerAddr string, sc *callScopeState, track *webrtc.TrackRemote, kind string, stopCh <-chan struct{}) {
+func (t *CallMediaTransport) readRemoteTrack(pc *webrtc.PeerConnection, scopeID, peerAddr string, sc *callScopeState, track *webrtc.TrackRemote, kind string, stopCh <-chan struct{}) {
 	if kind == "" {
 		return
 	}
 
+	isVideo := kind == MediaKindVideo || kind == MediaKindScreen
 	var vp8Buf []byte
 	var expectedSeq uint16
 	var frameTS uint32
 	assembling := false
+	gotKeyFrame := false
+	var lastPLI time.Time
+	sendPLI := func() {
+		if !isVideo || pc == nil || time.Since(lastPLI) < time.Second {
+			return
+		}
+		lastPLI = time.Now()
+		_ = pc.WriteRTCP([]rtcp.Packet{&rtcp.PictureLossIndication{MediaSSRC: uint32(track.SSRC())}})
+	}
+	if isVideo {
+		sendPLI()
+	}
 
 	for {
 		select {
@@ -436,12 +477,22 @@ func (t *CallMediaTransport) readRemoteTrack(scopeID, peerAddr string, sc *callS
 		plaintext, kid, decErr := sc.keyring.DecryptWithPrefix(encryptedFrame, prefixLen, peerAddr)
 		if decErr != nil {
 			t.rejected.Add(1)
+			if isVideo && !gotKeyFrame {
+				sendPLI()
+			}
 			continue
 		}
 		if kind == MediaKindAudio {
 			t.decAudio.Add(1)
 		} else {
 			t.decVideo.Add(1)
+			if len(plaintext) > 0 {
+				if plaintext[0]&0x01 == 0 {
+					gotKeyFrame = true
+				} else if !gotKeyFrame {
+					sendPLI()
+				}
+			}
 		}
 
 		t.mu.Lock()
@@ -559,8 +610,25 @@ func (t *CallMediaTransport) AddCandidate(scopeID, peerAddr, candidateJSON strin
 		return err
 	}
 	t.mu.Lock()
-	c := t.peers[callPeerKey{ScopeID: scopeID, PeerAddr: peerAddr}]
+	key := callPeerKey{ScopeID: scopeID, PeerAddr: peerAddr}
+	c := t.peers[key]
 	if c == nil || c.pc == nil || c.closed {
+		now := time.Now()
+		cutoff := now.Add(-15 * time.Second)
+		if t.earlyCands == nil {
+			t.earlyCands = make(map[callPeerKey][]earlyICECand)
+		}
+		existing := t.earlyCands[key]
+		kept := existing[:0]
+		for _, item := range existing {
+			if !item.at.Before(cutoff) {
+				kept = append(kept, item)
+			}
+		}
+		if len(kept) < 32 {
+			kept = append(kept, earlyICECand{cand: cand, at: now})
+		}
+		t.earlyCands[key] = kept
 		t.mu.Unlock()
 		return nil
 	}

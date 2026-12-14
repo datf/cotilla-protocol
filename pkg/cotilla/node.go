@@ -101,21 +101,25 @@ type Node struct {
 	seededApps map[string]*seededAppBundle
 
 	// Anchor & gateway tracking
-	anchorPeers        map[string]bool
-	fallbackMode       bool
-	gatewayPeersMu     sync.RWMutex
-	gatewayPeers       map[string]bool
-	supervisorStop     chan struct{}
-	supervisorStopOnce sync.Once
-	bgMu               sync.Mutex
-	bgStopped          bool
-	bgWG               sync.WaitGroup
-	lastShuffleAt      time.Time
+	anchorPeers         map[string]bool
+	fallbackMode        bool
+	gatewayPeersMu      sync.RWMutex
+	gatewayPeers        map[string]bool
+	supervisorStop      chan struct{}
+	supervisorStopOnce  sync.Once
+	bgMu                sync.Mutex
+	bgStopped           bool
+	bgWG                sync.WaitGroup
+	lastShuffleAt       time.Time
+	lastCallHeartbeatAt time.Time
 
 	// Scoped Secondary WebRTC Calls & DM scopes
-	dmScopes    map[string]*dmScope
-	activeCalls map[string]*callSession
-	callRoster  map[string]map[string]*CallPeerState
+	dmScopes              map[string]*dmScope
+	pendingDMProfiles     map[string]*UserProfile
+	activeCalls           map[string]*callSession
+	callRoster            map[string]map[string]*CallPeerState
+	callRosterTTLOverride time.Duration
+	callHeartbeatOverride time.Duration
 
 	// 3-Tier Persistent Master/Device Identity, Account Sync & User Profiles
 	masterID         *MasterIdentity
@@ -141,25 +145,26 @@ func NewNode(id *Identity, roomID string, roomKey RoomKey, cfg Config, tr Transp
 	primary := newChannelState(roomID, roomKey, ChannelPrivate, primarySess, myKp, GroupTypeText, cfg)
 
 	n := &Node{
-		ID:             id,
-		Cfg:            cfg,
-		Transport:      tr,
-		Hooks:          hooks,
-		ChannelState:   primary,
-		channels:       make(map[string]*ChannelState),
-		channelsByHash: make(map[uint32]*ChannelState),
-		channelPeers:   make(map[string]map[string]bool),
-		overlay:        NewOverlayView(id.Address(), cfg),
-		broadcaster:    NewExpandingBroadcaster(cfg),
-		packetCache:    NewPacketCache(cfg.GossipCacheTTL, maxGossipCacheEntries),
-		seededApps:     make(map[string]*seededAppBundle),
-		anchorPeers:    make(map[string]bool),
-		gatewayPeers:   make(map[string]bool),
-		supervisorStop: make(chan struct{}),
-		dmScopes:       make(map[string]*dmScope),
-		activeCalls:    make(map[string]*callSession),
-		callRoster:     make(map[string]map[string]*CallPeerState),
-		avatars:        newAvatarCache(MaxCachedAvatars),
+		ID:                id,
+		Cfg:               cfg,
+		Transport:         tr,
+		Hooks:             hooks,
+		ChannelState:      primary,
+		channels:          make(map[string]*ChannelState),
+		channelsByHash:    make(map[uint32]*ChannelState),
+		channelPeers:      make(map[string]map[string]bool),
+		overlay:           NewOverlayView(id.Address(), cfg),
+		broadcaster:       NewExpandingBroadcaster(cfg),
+		packetCache:       NewPacketCache(cfg.GossipCacheTTL, maxGossipCacheEntries),
+		seededApps:        make(map[string]*seededAppBundle),
+		anchorPeers:       make(map[string]bool),
+		gatewayPeers:      make(map[string]bool),
+		supervisorStop:    make(chan struct{}),
+		dmScopes:          make(map[string]*dmScope),
+		pendingDMProfiles: make(map[string]*UserProfile),
+		activeCalls:       make(map[string]*callSession),
+		callRoster:        make(map[string]map[string]*CallPeerState),
+		avatars:           newAvatarCache(MaxCachedAvatars),
 	}
 	if roomID != "" {
 		n.channels[roomID] = primary
@@ -380,66 +385,40 @@ func (n *Node) AddPeer(addr string) {
 		go n.syncOffersToPeer(addr)
 		go n.syncCallPresenceToPeer(addr)
 		n.startBG(n.requestPendingAppManifests)
+		n.startBG(n.rebroadcastPendingPairingReq)
 	}
 }
 
 // RemovePeer removes a disconnected peer and triggers HyParView repair from the passive view,
 // excluding addr itself so we never immediately re-dial a peer that just disconnected.
+// Transient overlay disconnections (such as HyParView active-view rotations) do not revoke
+// direct secondary call SFrame RX keys; key revocation is reserved for MLS eviction,
+// explicit PortCallCtrl "leave", and signed PortLeave.
 func (n *Node) RemovePeer(addr string) {
 	wasActive := n.overlay.RemoveActive(addr, !n.isEvictedEverywhere(addr))
-	type closedCallPeer struct {
-		scopeID  string
-		peerAddr string
-	}
-	var affectedRooms []string
-	var closedCalls []closedCallPeer
+	affectedSet := make(map[string]bool)
 
 	n.mu.Lock()
 	for roomID, m := range n.channelPeers {
-		ch := n.channels[roomID]
-		removed := false
 		if m[addr] {
 			delete(m, addr)
-			removed = true
+			affectedSet[roomID] = true
 		}
-		if ch != nil {
+		if ch := n.channels[roomID]; ch != nil {
 			if sessPub := ch.sessionByTransport[addr]; sessPub != "" {
-				if m[sessPub] {
-					delete(m, sessPub)
-					removed = true
-				}
-				if roster := n.callRoster[roomID]; roster != nil && roster[sessPub] != nil {
-					delete(roster, sessPub)
-				}
-				if sess := n.activeCalls[roomID]; sess != nil && sess.Peers[sessPub] != nil {
-					delete(sess.Peers, sessPub)
-					closedCalls = append(closedCalls, closedCallPeer{scopeID: roomID, peerAddr: sessPub})
-				}
+				delete(m, sessPub)
+				affectedSet[roomID] = true
 			}
 		}
-		if removed {
-			affectedRooms = append(affectedRooms, roomID)
-		}
 	}
-	for _, roster := range n.callRoster {
-		if roster != nil && roster[addr] != nil {
-			delete(roster, addr)
-		}
-	}
-	for scopeID, sess := range n.activeCalls {
-		if sess != nil && sess.Peers[addr] != nil {
-			delete(sess.Peers, addr)
-			closedCalls = append(closedCalls, closedCallPeer{scopeID: scopeID, peerAddr: addr})
+	for roomID, ch := range n.channels {
+		if ch != nil && ch.sessionByTransport[addr] != "" {
+			affectedSet[roomID] = true
 		}
 	}
 	n.mu.Unlock()
 
-	if n.Hooks.OnCallPeerClosed != nil {
-		for _, cc := range closedCalls {
-			n.Hooks.OnCallPeerClosed(cc.scopeID, cc.peerAddr)
-		}
-	}
-	for _, rid := range affectedRooms {
+	for rid := range affectedSet {
 		n.notifyChannelMembersChanged(rid)
 	}
 	if wasActive && !n.IsGatewayPeer(addr) {
@@ -805,6 +784,8 @@ func (n *Node) LeaveChannel(roomID string) {
 	tag := fmt.Sprintf("group:%d", ch.ChannelHash)
 	delete(n.channels, roomID)
 	delete(n.channelsByHash, ch.ChannelHash)
+	delete(n.channelPeers, roomID)
+	delete(n.callRoster, roomID)
 	zeroizeBytes(ch.RoomKey[:])
 	zeroizeBytes(ch.BootstrapKey[:])
 	for ep, k := range ch.epochKeys {
@@ -832,6 +813,7 @@ func (n *Node) LeaveChannel(roomID string) {
 	if n.broadcaster != nil {
 		n.broadcaster.MarkSatisfied(tag)
 	}
+	n.notifyChannelMembersChanged(roomID)
 }
 
 // AttachPrimaryChannel joins or switches the primary text room on an existing Node
@@ -925,10 +907,15 @@ func (n *Node) superviseMesh() {
 		n.DiscoverPeers()
 	}
 	n.maintainGroupQuotas()
+	n.rebroadcastPendingPairingReq()
 	if time.Since(n.lastShuffleAt) >= n.Cfg.ShuffleInterval {
 		n.lastShuffleAt = time.Now()
 		n.stepHyParViewShuffle()
 		n.rotateExcessPeer()
+	}
+	if time.Since(n.lastCallHeartbeatAt) >= n.callHeartbeatInterval() {
+		n.lastCallHeartbeatAt = time.Now()
+		n.broadcastCallHeartbeats()
 	}
 }
 

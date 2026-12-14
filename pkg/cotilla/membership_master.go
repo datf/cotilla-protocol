@@ -41,12 +41,30 @@ func (n *Node) ResolvePeerTransport(roomID, addr string) string {
 		if ch.sessionByTransport[addr] != "" {
 			return addr
 		}
+		var fallbackTP string
 		for sessPub, masterPub := range ch.sessionToMaster {
-			if masterPub == addr {
-				if tp := ch.transportBySession[sessPub]; tp != "" {
-					return tp
-				}
+			if masterPub != addr {
+				continue
 			}
+			if ch.evictedPeers[sessPub] > 0 {
+				continue
+			}
+			if ch.mlsGroup != nil && ch.mlsGroup.FindLeafByAddress(sessPub) < 0 {
+				continue
+			}
+			tp := ch.transportBySession[sessPub]
+			if tp == "" {
+				continue
+			}
+			if n.overlay != nil && n.overlay.EncKey(tp) != "" {
+				return tp
+			}
+			if fallbackTP == "" {
+				fallbackTP = tp
+			}
+		}
+		if fallbackTP != "" {
+			return fallbackTP
 		}
 		return ""
 	}

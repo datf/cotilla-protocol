@@ -135,16 +135,17 @@ type InviteResponse struct {
 
 // CallPresencePayload is the decrypted body of CallControlFrame announcing scoped call state.
 type CallPresencePayload struct {
-	Action       string `json:"action"` // "join" | "leave" | "update"
-	ScopeID      string `json:"scope_id"`
-	IsDM         bool   `json:"is_dm,omitempty"`
-	CallID       string `json:"call_id"`
-	Epoch        int64  `json:"epoch"`
-	LeafIndex    int    `json:"leaf_index"`
-	SenderEncPub string `json:"sender_enc_pub,omitempty"`
-	Audio        bool   `json:"audio"`
-	Video        bool   `json:"video"`
-	Screen       bool   `json:"screen"`
+	Action             string `json:"action"` // "join" | "leave" | "update"
+	ScopeID            string `json:"scope_id"`
+	IsDM               bool   `json:"is_dm,omitempty"`
+	CallID             string `json:"call_id"`
+	Epoch              int64  `json:"epoch"`
+	LeafIndex          int    `json:"leaf_index"`
+	SenderTransportPub string `json:"sender_transport_pub,omitempty"`
+	SenderEncPub       string `json:"sender_enc_pub,omitempty"`
+	Audio              bool   `json:"audio"`
+	Video              bool   `json:"video"`
+	Screen             bool   `json:"screen"`
 }
 
 // CallControlFrame transports encrypted, signed ephemeral call presence across verified scope members.

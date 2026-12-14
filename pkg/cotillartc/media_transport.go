@@ -5,6 +5,7 @@ package cotillartc
 import (
 	"sync"
 	"sync/atomic"
+	"time"
 
 	cot "github.com/datf/cotilla-protocol/pkg/cotilla"
 	"github.com/pion/webrtc/v4"
@@ -278,8 +279,25 @@ func (t *CallMediaTransport) HandlePresence(scopeID, from string, payload *cot.C
 	t.mu.Unlock()
 
 	if t.HasPeer(scopeID, from) {
-		t.clearPendingOffer(key)
-		return
+		stale := false
+		t.mu.Lock()
+		if cp := t.peers[key]; cp != nil && cp.pc != nil {
+			st := cp.pc.ConnectionState()
+			age := time.Since(cp.createdAt)
+			if st == webrtc.PeerConnectionStateFailed ||
+				st == webrtc.PeerConnectionStateDisconnected ||
+				st == webrtc.PeerConnectionStateClosed ||
+				(st == webrtc.PeerConnectionStateConnecting && age > 8*time.Second) ||
+				(st == webrtc.PeerConnectionStateNew && age > 2500*time.Millisecond) {
+				stale = true
+			}
+		}
+		t.mu.Unlock()
+		if !stale {
+			t.clearPendingOffer(key)
+			return
+		}
+		t.ClosePeer(scopeID, from)
 	}
 
 	go func() {
@@ -295,7 +313,20 @@ func (t *CallMediaTransport) HandlePresence(scopeID, from string, payload *cot.C
 		if sendFn != nil {
 			if err := sendFn(scopeID, from, "offer", offerSDP); err != nil {
 				t.reportError(scopeID, from, "send_offer", err)
+				return
 			}
+			time.AfterFunc(8*time.Second, func() {
+				t.mu.Lock()
+				cp := t.peers[key]
+				needsRetry := t.scopes[scopeID] != nil && cp != nil && cp.pc != nil && !cp.closed &&
+					cp.pc.ConnectionState() != webrtc.PeerConnectionStateConnected &&
+					time.Since(cp.createdAt) >= 7500*time.Millisecond
+				t.mu.Unlock()
+				if needsRetry {
+					t.ClosePeer(scopeID, from)
+					t.HandlePresence(scopeID, from, &cot.CallPresencePayload{Action: "update"})
+				}
+			})
 		}
 	}()
 }

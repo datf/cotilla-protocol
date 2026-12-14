@@ -145,6 +145,22 @@ services:
     networks:
       - cotilla-bench
 
+  fyne-eve:
+    image: cotilla-fyne:testbench
+    container_name: cotilla-fyne-eve
+    environment:
+      - CLIENT_NAME=fyne-eve
+      - SIGNALING_URL=ws://signaling:8080/ws
+      - STUN_URLS=
+      - REAL_CODECS=1
+      - PORT=8080
+    ports:
+      - "18095:8080"
+    depends_on:
+      - signaling
+    networks:
+      - cotilla-bench
+
 networks:
   cotilla-bench:
     driver: bridge

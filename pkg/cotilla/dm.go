@@ -153,9 +153,27 @@ func (n *Node) handleDirectInvite(from string, invite *DirectInvite) {
 		payload.SenderMasterPub = masterPub
 	}
 	if payload.SenderProfile != nil {
-		if err := VerifyUserProfile(payload.SenderProfile); err != nil {
+		valid := VerifyUserProfile(payload.SenderProfile) == nil &&
+			payload.SenderProfile.SessionPub == invite.FromSignPub &&
+			payload.SenderProfile.MasterPub == payload.SenderMasterPub
+		if !valid {
 			payload.SenderProfile = nil
 		}
+	}
+	if payload.SenderProfile != nil && payload.RoomID != "" {
+		n.mu.Lock()
+		if cur := n.dmScopes[payload.RoomID]; cur != nil {
+			if cur.PeerProfile == nil || payload.SenderProfile.UpdatedAt > cur.PeerProfile.UpdatedAt ||
+				(payload.SenderProfile.UpdatedAt == cur.PeerProfile.UpdatedAt && payload.SenderProfile.Signature > cur.PeerProfile.Signature) {
+				cur.PeerProfile = payload.SenderProfile.Clone()
+			}
+		} else {
+			if n.pendingDMProfiles == nil {
+				n.pendingDMProfiles = make(map[string]*UserProfile)
+			}
+			n.pendingDMProfiles[payload.RoomID] = payload.SenderProfile.Clone()
+		}
+		n.mu.Unlock()
 	}
 	if n.Hooks.OnDirectInvite != nil {
 		n.Hooks.OnDirectInvite(invite, payload)
@@ -207,6 +225,20 @@ func (n *Node) handleInviteResponse(from string, res *InviteResponse) {
 	}
 	if n.Hooks.OnInviteResponse != nil {
 		n.Hooks.OnInviteResponse(res)
+	}
+	if res.Accepted && n.Transport != nil {
+		n.mu.RLock()
+		var matchingRooms []string
+		for rid, dm := range n.dmScopes {
+			if n.isAuthorizedDMPeerLocked(dm, res.FromSignPub) {
+				matchingRooms = append(matchingRooms, rid)
+			}
+		}
+		n.mu.RUnlock()
+		for _, rid := range matchingRooms {
+			roomID := rid
+			n.startBG(func() { n.broadcastOwnProfileToDMScope(roomID) })
+		}
 	}
 }
 
@@ -342,15 +374,17 @@ func (n *Node) handleDMControl(from, kind string, payload []byte) {
 		if err := json.Unmarshal(pt, &prof); err != nil || VerifyUserProfile(&prof) != nil {
 			return
 		}
+		updated := false
 		n.mu.Lock()
 		if cur := n.dmScopes[env.RoomID]; cur != nil {
 			if cur.PeerProfile == nil || prof.UpdatedAt > cur.PeerProfile.UpdatedAt ||
 				(prof.UpdatedAt == cur.PeerProfile.UpdatedAt && prof.Signature > cur.PeerProfile.Signature) {
 				cur.PeerProfile = prof.Clone()
+				updated = true
 			}
 		}
 		n.mu.Unlock()
-		if n.Hooks.OnUserProfile != nil {
+		if updated && n.Hooks.OnUserProfile != nil {
 			n.Hooks.OnUserProfile(env.RoomID, prof.Clone())
 		}
 	case "avatar_req":

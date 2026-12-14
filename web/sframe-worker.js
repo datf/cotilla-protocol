@@ -507,7 +507,7 @@ function attachEncodedPipeline(readable, writable, options) {
   const mediaKind = (options && options.mediaKind) || "audio";
 
   const dirKey = direction === "encrypt" ? "encrypt" : "decrypt";
-  const kindKey = mediaKind === "video" ? "Video" : "Audio";
+  const kindKey = mediaKind === "audio" ? "Audio" : "Video";
   stats.attached[dirKey + kindKey] = (stats.attached[dirKey + kindKey] || 0) + 1;
 
   const transformStream = new TransformStream({

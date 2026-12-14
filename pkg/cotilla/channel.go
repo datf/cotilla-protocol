@@ -164,13 +164,14 @@ type ChannelState struct {
 	lastSeenMsgID string
 
 	// Expanding-Ring Targeted Sync
-	syncMutex        sync.Mutex
-	syncBatchSize    int
-	queriedSyncPeers map[string]bool
-	syncActive       bool
-	syncLastReqAt    time.Time
-	syncLastRespAt   time.Time
-	lastPeerInfoAt   time.Time
+	syncMutex                  sync.Mutex
+	syncBatchSize              int
+	queriedSyncPeers           map[string]bool
+	syncActive                 bool
+	syncLastReqAt              time.Time
+	syncLastRespAt             time.Time
+	lastPeerInfoAt             time.Time
+	lastOpenProfileBroadcastAt time.Time
 
 	// Public App Distribution metadata
 	IsAppDist        bool

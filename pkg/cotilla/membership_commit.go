@@ -455,9 +455,12 @@ func (n *Node) handleEpochCommitInternal(from string, commit *EpochCommit, maxSk
 	if n.masterID != nil {
 		selfMaster = n.masterID.Address()
 	}
+	isBinaryRejoinWelcome := ch.groupType == GroupTypeBinary && currentEpoch == 1 &&
+		ch.mlsGroup != nil && ch.mlsGroup.Tree != nil && ch.mlsGroup.Tree.NumLeaves <= 1 &&
+		commit.MLSWelcome != nil && commit.AddedPeer == selfSess && commit.EpochID > 1
 	n.mu.RUnlock()
 
-	if evicted || (joinedEpoch > 0 && !admitted) {
+	if evicted || (joinedEpoch > 0 && !admitted && !isBinaryRejoinWelcome) {
 		return false
 	}
 	isSelfEvicted := commit.EvictedPeer == selfSess || (selfMaster != "" && commit.EvictedMaster == selfMaster)

@@ -116,6 +116,7 @@
       this.activeCalls = new Map(); // scopeID -> { scopeID, isDM, opts, peers: Map, bundleReady }
       this.callPCs = new Map(); // `${scopeID}::${peerAddr}` -> call peer entry
       this._callSignalQueues = new Map(); // `${scopeID}::${peerAddr}` -> sequential promise chain
+      this._earlyCallCandidates = new Map(); // `${scopeID}::${peerAddr}` -> [{ cand, ts }]
       this.sframeWorker = null;
       this._workerReqSeq = 0;
       this._workerAcks = new Map();
@@ -1245,11 +1246,20 @@
       if (videoTrack !== undefined) {
         this._localVideoTrack = videoTrack || null;
         this._localVideoKind = videoKind || null;
-        if (camTrack === undefined && videoKind !== "screen") {
-          this._localCamTrack = videoTrack || null;
-        }
-        if (screenTrack === undefined && videoKind === "screen") {
-          this._localScreenTrack = videoTrack || null;
+        if (videoTrack === null && !videoKind) {
+          if (camTrack === undefined) {
+            this._localCamTrack = null;
+          }
+          if (screenTrack === undefined) {
+            this._localScreenTrack = null;
+          }
+        } else {
+          if (camTrack === undefined && videoKind !== "screen") {
+            this._localCamTrack = videoTrack || null;
+          }
+          if (screenTrack === undefined && videoKind === "screen") {
+            this._localScreenTrack = videoTrack || null;
+          }
         }
       }
       if (videoParams !== undefined) {
@@ -1477,8 +1487,19 @@
         pendingCandidates: [],
         makingOffer: false,
         closed: false,
+        createdAt: Date.now(),
         attachedTransforms: new WeakSet(),
       };
+      const early = this._earlyCallCandidates.get(key);
+      if (early && early.length > 0) {
+        const cutoff = Date.now() - 15000;
+        for (const item of early) {
+          if (item.ts >= cutoff) {
+            entry.pendingCandidates.push(item.cand);
+          }
+        }
+        this._earlyCallCandidates.delete(key);
+      }
       this.callPCs.set(key, entry);
 
       pc.onicecandidate = (ev) => {
@@ -1500,6 +1521,20 @@
         this._emit("callPeerState", { scopeID, peerAddr, state: st });
         if (st === "failed" || st === "closed") {
           this._closeCallPeer(scopeID, peerAddr);
+          if (st === "failed") {
+            setTimeout(() => {
+              const call = this.activeCalls.get(scopeID);
+              if (!call || !call.peers.has(peerAddr) || this._hasCallPeer(scopeID, peerAddr)) {
+                return;
+              }
+              const selfAddr = this._callSelfAddr(scopeID, !!call.isDM);
+              if (selfAddr && selfAddr < peerAddr) {
+                this._initiateCallOffer(scopeID, peerAddr).catch((err) => {
+                  console.warn("call offer retry error for", peerAddr, err);
+                });
+              }
+            }, 1500);
+          }
         }
       };
 
@@ -1670,6 +1705,21 @@
         if (wasm.sendCallSignal) {
           parseCotillaJSON(wasm.sendCallSignal(scopeID, peerAddr, "offer", sdpStr));
         }
+        setTimeout(() => {
+          if (entry.closed) return;
+          const st = entry.pc && entry.pc.connectionState;
+          if (st === "connected") return;
+          const c = this.activeCalls.get(scopeID);
+          if (!c || !c.peers.has(peerAddr)) return;
+          const cur = this.callPCs.get(this._callKey(scopeID, peerAddr));
+          if (cur !== entry) return;
+          const sa = this._callSelfAddr(scopeID, !!c.isDM);
+          if (!sa || sa >= peerAddr) return;
+          this._closeCallPeer(scopeID, peerAddr);
+          this._initiateCallOffer(scopeID, peerAddr).catch((err) => {
+            console.warn("call offer watchdog retry error for", peerAddr, err);
+          });
+        }, 8000);
       } finally {
         entry.makingOffer = false;
       }
@@ -1717,10 +1767,27 @@
         return;
       }
       call.peers.set(from, payload);
-      if (selfAddr && selfAddr < from && !this._hasCallPeer(scopeID, from)) {
-        this._initiateCallOffer(scopeID, from).catch((err) => {
-          console.warn("call offer error for", from, err);
-        });
+      if (selfAddr && selfAddr < from) {
+        const existingEntry = this.callPCs.get(this._callKey(scopeID, from));
+        const connSt = existingEntry?.pc?.connectionState;
+        const sigSt = existingEntry?.pc?.signalingState;
+        const ageMs = Date.now() - (existingEntry?.createdAt || 0);
+        const staleUnanswered =
+          existingEntry &&
+          connSt !== "connected" &&
+          (connSt === "failed" ||
+            connSt === "disconnected" ||
+            connSt === "closed" ||
+            (connSt === "connecting" && ageMs > 8000) ||
+            (connSt !== "connecting" && ageMs > 2500 && (payload.action === "join" || sigSt === "have-local-offer")));
+        if (staleUnanswered) {
+          this._closeCallPeer(scopeID, from);
+        }
+        if (!this._hasCallPeer(scopeID, from)) {
+          this._initiateCallOffer(scopeID, from).catch((err) => {
+            console.warn("call offer error for", from, err);
+          });
+        }
       }
     }
 
@@ -1776,8 +1843,8 @@
         const selfAddr = this._callSelfAddr(scopeID, !!sig.is_dm);
         const polite = !selfAddr || selfAddr > from;
         let entry = this.callPCs.get(this._callKey(scopeID, from));
-        if (entry && !entry.closed && (entry.makingOffer || entry.pc.signalingState !== "stable")) {
-          if (!polite) {
+        if (entry && !entry.closed && (entry.makingOffer || entry.pc.signalingState !== "stable" || entry.pc.connectionState !== "connected")) {
+          if (!polite && (entry.makingOffer || entry.pc.signalingState !== "stable")) {
             return;
           }
           this._closeCallPeer(scopeID, from);
@@ -1814,8 +1881,26 @@
         return;
       }
 
-      const entry = this.callPCs.get(this._callKey(scopeID, from));
-      if (!entry || entry.closed) return;
+      const key = this._callKey(scopeID, from);
+      const entry = this.callPCs.get(key);
+      if (!entry || entry.closed) {
+        if (sig.kind === "candidate") {
+          let cand;
+          try {
+            cand = JSON.parse(sig.payload);
+          } catch {
+            return;
+          }
+          const now = Date.now();
+          const cutoff = now - 15000;
+          const arr = (this._earlyCallCandidates.get(key) || []).filter((x) => x.ts >= cutoff);
+          if (arr.length < 32) {
+            arr.push({ cand, ts: now });
+          }
+          this._earlyCallCandidates.set(key, arr);
+        }
+        return;
+      }
 
       if (sig.kind === "answer") {
         try {

@@ -3,6 +3,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -26,6 +27,7 @@ func ensureBootstrapNode(distRoomID string, roomKey cot.RoomKey) error {
 	}
 	if node == nil {
 		node = cot.NewNode(self, distRoomID, roomKey, protocolCfg, pion, buildNodeHooks())
+		node.StartMeshSupervisor(context.Background(), 2*time.Second)
 	}
 	return nil
 }

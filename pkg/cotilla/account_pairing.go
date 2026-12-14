@@ -273,10 +273,6 @@ func (n *Node) JoinWithPairingInvite(uriOrJSON, deviceLabel string) (sasCode, ma
 	n.mu.Unlock()
 
 	sas := ComputePairingSAS(inv.Token, inv.MasterPub, dev.ID.Address(), inv.InviterPub)
-	ctrl.mu.Lock()
-	ctrl.activeJoin = &pendingPairingJoin{invite: inv, device: dev, sas: sas}
-	ctrl.mu.Unlock()
-
 	req := &PairingRequest{
 		Token:          inv.Token,
 		NewDevicePub:   dev.ID.Address(),
@@ -292,9 +288,52 @@ func (n *Node) JoinWithPairingInvite(uriOrJSON, deviceLabel string) (sasCode, ma
 	}
 	req.Signature = hex.EncodeToString(dev.ID.Sign(CanonicalPairingRequest(req)))
 
+	ctrl.mu.Lock()
+	ctrl.activeJoin = &pendingPairingJoin{invite: inv, device: dev, sas: sas, req: req, lastReqAt: time.Now()}
+	ctrl.mu.Unlock()
+
 	_ = n.sendBootstrapGroupPacket(ch, BroadcastAddr, PortPairingReq, req)
 	n.startGroupDiscovery(ch)
 	return sas, inv.MasterPub, inv.ExpiresAt, nil
+}
+
+// rebroadcastPendingPairingReq retries an active JoinWithPairingInvite request once
+// overlay peers connect, so pairing succeeds even when invoked before mesh convergence.
+func (n *Node) rebroadcastPendingPairingReq() {
+	if n.isStopped() || n.Transport == nil || len(n.liveNonGatewayPeers()) == 0 {
+		return
+	}
+	n.mu.RLock()
+	ctrl := n.accountSync
+	n.mu.RUnlock()
+	if ctrl == nil {
+		return
+	}
+	ctrl.mu.Lock()
+	aj := ctrl.activeJoin
+	if aj == nil || aj.invite == nil || aj.device == nil || aj.req == nil {
+		ctrl.mu.Unlock()
+		return
+	}
+	now := time.Now()
+	if now.UnixMilli() > aj.invite.ExpiresAt || now.Sub(aj.lastReqAt) < 1500*time.Millisecond {
+		ctrl.mu.Unlock()
+		return
+	}
+	aj.lastReqAt = now
+	reqCopy := *aj.req
+	reqCopy.Timestamp = now.UnixMilli()
+	reqCopy.Signature = hex.EncodeToString(aj.device.ID.Sign(CanonicalPairingRequest(&reqCopy)))
+	syncRoomID := aj.invite.SyncRoomID
+	ctrl.mu.Unlock()
+
+	n.mu.RLock()
+	ch := n.channels[syncRoomID]
+	n.mu.RUnlock()
+	if ch == nil {
+		return
+	}
+	_ = n.sendBootstrapGroupPacket(ch, BroadcastAddr, PortPairingReq, &reqCopy)
 }
 
 func (n *Node) handlePairingReq(ch *ChannelState, req *PairingRequest) {

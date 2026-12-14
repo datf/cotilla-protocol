@@ -204,8 +204,8 @@ function bindClientEvents() {
     handleRemoteCallPresence(scopeID, from, payload);
   });
 
-  client.on("callRemoteTrack", ({ scopeID, peerAddr, kind, track, stream }) => {
-    handleRemoteCallTrack(scopeID, peerAddr, kind, track, stream);
+  client.on("callRemoteTrack", ({ scopeID, peerAddr, kind, mediaKind, track, stream }) => {
+    handleRemoteCallTrack(scopeID, peerAddr, kind, mediaKind, track, stream);
   });
 
   client.on("callPeerLeft", ({ scopeID, peerAddr }) => {
@@ -1102,7 +1102,7 @@ function syncRemotePeerTile(peerAddr) {
   renderPeers();
 }
 
-function handleRemoteCallTrack(scopeID, peerAddr, kind, track, stream) {
+function handleRemoteCallTrack(scopeID, peerAddr, kind, mediaKind, track, stream) {
   if (!state.voiceConnected || !state.activeCallScope || state.activeCallScope.scopeID !== scopeID) {
     return;
   }
@@ -1113,8 +1113,12 @@ function handleRemoteCallTrack(scopeID, peerAddr, kind, track, stream) {
     entry = {
       audioStream: null,
       videoStream: null,
+      camStream: null,
+      screenStream: null,
       audioTrack: null,
       videoTrack: null,
+      camTrack: null,
+      screenTrack: null,
       hasAudio: false,
       hasVideo: peerSendingVideo(scopeID, peerAddr),
       container: null,
@@ -1129,8 +1133,21 @@ function handleRemoteCallTrack(scopeID, peerAddr, kind, track, stream) {
   }
 
   if (kind === "video") {
-    entry.videoTrack = track;
-    entry.videoStream = typeof window.MediaStream === "function" ? new window.MediaStream([track]) : (stream || null);
+    const ms = typeof window.MediaStream === "function" ? new window.MediaStream([track]) : (stream || null);
+    if (mediaKind === "screen") {
+      entry.screenTrack = track;
+      entry.screenStream = ms;
+      const peerState = state.callPeers && state.callPeers.get ? state.callPeers.get(peerAddr) : null;
+      if (peerState && peerState.screen) {
+        entry.videoTrack = track;
+        entry.videoStream = ms;
+      }
+    } else {
+      entry.camTrack = track;
+      entry.camStream = ms;
+      entry.videoTrack = track;
+      entry.videoStream = ms;
+    }
   } else {
     entry.audioTrack = track;
     entry.audioStream = typeof window.MediaStream === "function" ? new window.MediaStream([track]) : (stream || null);

@@ -12,6 +12,93 @@ import (
 // CallRosterTTL is the maximum age of a call roster entry before it is pruned as stale.
 const CallRosterTTL = 90 * time.Second
 
+// CallPresenceHeartbeatInterval is how often active call participants re-broadcast
+// presence updates to keep remote call rosters fresh past CallRosterTTL.
+const CallPresenceHeartbeatInterval = 10 * time.Second
+
+func (n *Node) callRosterTTL() time.Duration {
+	if n.callRosterTTLOverride > 0 {
+		return n.callRosterTTLOverride
+	}
+	return CallRosterTTL
+}
+
+func (n *Node) callHeartbeatInterval() time.Duration {
+	if n.callHeartbeatOverride > 0 {
+		return n.callHeartbeatOverride
+	}
+	return CallPresenceHeartbeatInterval
+}
+
+func (n *Node) broadcastCallHeartbeats() {
+	if n.isStopped() || n.Transport == nil {
+		return
+	}
+	type pendingHeartbeat struct {
+		cf      *CallControlFrame
+		ch      *ChannelState
+		isDM    bool
+		targets []string
+	}
+	var items []pendingHeartbeat
+	n.mu.RLock()
+	for scopeID, sess := range n.activeCalls {
+		if sess == nil || !sess.Joined {
+			continue
+		}
+		payload := n.buildCallPresencePayload("update", sess)
+		if cf, ch, targets, err := n.sealCallControlLocked(scopeID, sess.IsDM, &payload); err == nil {
+			items = append(items, pendingHeartbeat{cf: cf, ch: ch, isDM: sess.IsDM, targets: targets})
+		}
+	}
+	n.mu.RUnlock()
+	for _, it := range items {
+		n.dispatchCallControl(it.cf, it.ch, it.isDM, it.targets)
+	}
+}
+
+func (n *Node) closeCallPeerOnLeave(addr string) {
+	type closedCallPeer struct {
+		scopeID  string
+		peerAddr string
+	}
+	var closedCalls []closedCallPeer
+
+	n.mu.Lock()
+	for roomID, ch := range n.channels {
+		if ch == nil {
+			continue
+		}
+		if sessPub := ch.sessionByTransport[addr]; sessPub != "" {
+			if roster := n.callRoster[roomID]; roster != nil {
+				delete(roster, sessPub)
+			}
+			if sess := n.activeCalls[roomID]; sess != nil && sess.Peers[sessPub] != nil {
+				delete(sess.Peers, sessPub)
+				closedCalls = append(closedCalls, closedCallPeer{scopeID: roomID, peerAddr: sessPub})
+			}
+		}
+	}
+	for _, roster := range n.callRoster {
+		if roster != nil {
+			delete(roster, addr)
+		}
+	}
+	for scopeID, sess := range n.activeCalls {
+		if sess != nil && sess.Peers[addr] != nil {
+			delete(sess.Peers, addr)
+			closedCalls = append(closedCalls, closedCallPeer{scopeID: scopeID, peerAddr: addr})
+		}
+	}
+	n.mu.Unlock()
+
+	if n.Hooks.OnCallPeerClosed != nil {
+		for _, cc := range closedCalls {
+			n.Hooks.OnCallPeerClosed(cc.scopeID, cc.peerAddr)
+		}
+	}
+}
+
 // CallOptions configures which media capabilities a participant enables when joining a call.
 type CallOptions struct {
 	ListenOnly bool `json:"listen_only"`
@@ -100,6 +187,12 @@ func (n *Node) RegisterDMScopeWithMaster(roomID, peerAddr, peerMasterPub string,
 			RoomKey:         key,
 			ledger:          newMessageLedger(),
 		}
+	}
+	if pending := n.pendingDMProfiles[roomID]; pending != nil {
+		if cur := n.dmScopes[roomID]; cur != nil && cur.PeerProfile == nil {
+			cur.PeerProfile = pending.Clone()
+		}
+		delete(n.pendingDMProfiles, roomID)
 	}
 	n.mu.Unlock()
 	if n.Transport != nil {
@@ -195,7 +288,7 @@ func (n *Node) ActiveCallPeers(scopeID string) []CallPeerState {
 		if p == nil {
 			continue
 		}
-		if !p.LastSeen.IsZero() && now.Sub(p.LastSeen) > CallRosterTTL {
+		if !p.LastSeen.IsZero() && now.Sub(p.LastSeen) > n.callRosterTTL() {
 			continue
 		}
 		out = append(out, *p)
@@ -321,7 +414,7 @@ func (n *Node) prepopulateCallPeersLocked(scopeID string, isDM bool) map[string]
 		if addr == selfAddr || addr == n.Address() || st == nil {
 			continue
 		}
-		if !st.LastSeen.IsZero() && now.Sub(st.LastSeen) > CallRosterTTL {
+		if !st.LastSeen.IsZero() && now.Sub(st.LastSeen) > n.callRosterTTL() {
 			delete(n.callRoster[scopeID], addr)
 			continue
 		}
@@ -341,16 +434,17 @@ func (n *Node) prepopulateCallPeersLocked(scopeID string, isDM bool) map[string]
 
 func (n *Node) buildCallPresencePayload(action string, sess *callSession) CallPresencePayload {
 	return CallPresencePayload{
-		Action:       action,
-		ScopeID:      sess.ScopeID,
-		IsDM:         sess.IsDM,
-		CallID:       sess.CallID,
-		Epoch:        sess.Epoch,
-		LeafIndex:    sess.MyLeaf,
-		SenderEncPub: n.ID.EncAddress(),
-		Audio:        sess.SelfOpts.Audio,
-		Video:        sess.SelfOpts.Video,
-		Screen:       sess.SelfOpts.Screen,
+		Action:             action,
+		ScopeID:            sess.ScopeID,
+		IsDM:               sess.IsDM,
+		CallID:             sess.CallID,
+		Epoch:              sess.Epoch,
+		LeafIndex:          sess.MyLeaf,
+		SenderTransportPub: n.Address(),
+		SenderEncPub:       n.ID.EncAddress(),
+		Audio:              sess.SelfOpts.Audio,
+		Video:              sess.SelfOpts.Video,
+		Screen:             sess.SelfOpts.Screen,
 	}
 }
 

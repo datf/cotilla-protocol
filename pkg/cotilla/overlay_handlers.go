@@ -372,15 +372,22 @@ func (n *Node) handleGroupDiscover(from string, pkt *Packet, ch *ChannelState, g
 		n.Hooks.OnChannelDiscovered(ch.RoomID, pkt.From)
 	}
 	n.notifyChannelMembersChanged(ch.RoomID)
-	n.mu.RLock()
+	n.mu.Lock()
 	hasActiveCall := n.activeCalls[ch.RoomID] != nil && n.activeCalls[ch.RoomID].Joined
-	isOpenRoom := ch.mlsGroup == nil && ch.currentEpoch == 0 && !ch.IsAppDist && ch.groupType != GroupTypeBinary
-	n.mu.RUnlock()
+	shouldBroadcastOpenProfile := false
+	if ch.mlsGroup == nil && ch.currentEpoch == 0 && !ch.IsAppDist && ch.groupType != GroupTypeBinary {
+		now := time.Now()
+		if ch.lastOpenProfileBroadcastAt.IsZero() || now.Sub(ch.lastOpenProfileBroadcastAt) >= 10*time.Second {
+			ch.lastOpenProfileBroadcastAt = now
+			shouldBroadcastOpenProfile = true
+		}
+	}
+	n.mu.Unlock()
 	if hasActiveCall {
 		target := pkt.From
 		n.startBG(func() { n.syncCallPresenceToPeer(target) })
 	}
-	if isOpenRoom {
+	if shouldBroadcastOpenProfile {
 		n.startBG(func() { n.broadcastOwnProfileToChannel(ch) })
 	}
 	if !gd.IsReply {
@@ -416,6 +423,7 @@ func (n *Node) handleLeave(from string, lv *LeaveFrame) {
 	if !Verify(lv.Peer, CanonicalLeave(lv.Peer, lv.Timestamp), lv.Signature) {
 		return
 	}
+	n.closeCallPeerOnLeave(lv.Peer)
 	n.RemovePeer(lv.Peer)
 	if n.Transport != nil {
 		n.Transport.ClosePeer(lv.Peer)

@@ -12,7 +12,7 @@ import (
 
 const (
 	tombstoneRetention     = 30 * 24 * time.Hour
-	syncGenesisGraceWindow = 250 * time.Millisecond
+	syncGenesisGraceWindow = 500 * time.Millisecond
 )
 
 // AccountSyncOp identifies an account state synchronization operation inside a binary sync group.
@@ -52,9 +52,11 @@ type AccountSyncCmd struct {
 }
 
 type pendingPairingJoin struct {
-	invite *PairingInvite
-	device *DeviceIdentity
-	sas    string
+	invite    *PairingInvite
+	device    *DeviceIdentity
+	sas       string
+	req       *PairingRequest
+	lastReqAt time.Time
 }
 
 type pendingPairingHost struct {
@@ -249,6 +251,9 @@ func (n *Node) LoadAccount(acct *StoredAccount) error {
 	n.accountSync = ctrl
 	ctrl.applyProfileToNodeLocked(acct.Profile, acct.AvatarBytes)
 	channels := n.collectTextChannelsLocked()
+	for _, ch := range channels {
+		n.seedOwnProfileLocked(ch)
+	}
 	n.mu.Unlock()
 
 	for _, ch := range channels {
@@ -339,6 +344,28 @@ func (n *Node) joinSyncGroupNoSplitBrain(acct *StoredAccount, syncKey RoomKey) e
 	syncRoomID := acct.SyncRoomID
 	selfDevPub := acct.DeviceCert.DeviceSignPub
 	n.startBG(func() {
+		// Wait until at least one non-gateway overlay peer connects before starting the
+		// genesis grace window so a newly booted browser tab doesn't create a lone-wolf
+		// Epoch-1 tree before discovering online sibling devices over WebRTC.
+		peerWaitDeadline := time.Now().Add(5 * time.Second)
+		for len(n.liveNonGatewayPeers()) == 0 && time.Now().Before(peerWaitDeadline) {
+			t := time.NewTimer(100 * time.Millisecond)
+			select {
+			case <-n.supervisorStop:
+				t.Stop()
+				return
+			case <-t.C:
+			}
+		}
+		if len(n.liveNonGatewayPeers()) > 0 {
+			n.mu.RLock()
+			chNow := n.channelLocked(syncRoomID)
+			needReannounce := chNow != nil && chNow.currentEpoch == 0
+			n.mu.RUnlock()
+			if needReannounce {
+				n.sendPeerInfoTo(chNow, BroadcastAddr)
+			}
+		}
 		timer := time.NewTimer(syncGenesisGraceWindow)
 		defer timer.Stop()
 		select {
