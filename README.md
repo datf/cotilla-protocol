@@ -4,6 +4,11 @@ Cotilla ("gossip" in Spanish) is a lightweight, zero-knowledge, end-to-end encry
 
 It is designed for **ephemeral burner rooms** and **P2P-seeded web apps**: temporary, highly private spaces for 2 to 300+ peers to chat, exchange files, share encrypted audio/video, and bootstrap signed single-file web apps over the mesh with zero server persistence.
 
+### Demo:
+
+- **Web Client (`svelte/` / `p2p-chat-web-client`)**: See [`svelte/docs/demo.svg`](svelte/docs/demo.svg) (regenerated via `make demo-web`).
+- **Native Client (`fyne/` / `p2p-chat-native-client`)**: See [`fyne/docs/demo.svg`](fyne/docs/demo.svg) (regenerated via `make demo-native`).
+
 ---
 
 ## 1. Quick Start: Launching Server, Bootstrap, Seeder & Svelte App

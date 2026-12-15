@@ -39,7 +39,7 @@ endif
 
 .PHONY: all init submodules wasm web clib server seeder node bins \
 	bootstrap bootstrap-singlefile bootstrap-svelte svelte-bundle svelte-build svelte-test \
-	fyne fyne-test \
+	fyne fyne-test demo-web demo-native demos \
 	release-bin release-wasm release-clib package \
 	fmt-check vet race test tests checks perf vendor vuln run tidy clean \
 	testbench testbench-up testbench-down testbench-test testbench-fyne
@@ -153,6 +153,17 @@ fyne:
 ## fyne-test: run short unit and headless UI tests for the native Fyne client (against local protocol tree)
 fyne-test:
 	GOWORK=$(FYNE_GOWORK) $(GO) -C fyne test -short -count=1 ./...
+
+## demo-web: generate and validate GitHub-ready animated demo SVG for the Svelte web client
+demo-web: server svelte-build
+	COTILLA_BIN="$(CURDIR)/$(BIN_DIST)/cotilla-server" $(MAKE) -C svelte demo
+
+## demo-native: generate and validate headless animated demo SVG for the native Fyne client
+demo-native:
+	GOWORK=$(FYNE_GOWORK) $(MAKE) -C fyne demo demo-validate
+
+## demos: generate and validate animated demo SVGs for both Web and Native clients
+demos: demo-web demo-native
 
 ## release-bin: cross-compile server, seeder, and node for TARGET_GOOS/TARGET_GOARCH into dist/release/
 release-bin:
