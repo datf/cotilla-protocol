@@ -35,16 +35,16 @@ make submodules
 ### Option A: Seed the Single-File Svelte App via Bootstrap + Seeder (Recommended)
 
 ```bash
-# 1. Build cotilla-server, cotilla-seeder, signed Svelte single-file bundle,
+# 1. Build cotilla, cotilla-sign, signed Svelte single-file bundle,
 #    and single-file gzip-WASM bootstrap (cotilla-bootstrap/dist/index.html + dist/apps/)
-make server bootstrap-svelte
+make bins bootstrap-svelte
 
 # 2. Terminal 1 — Start the zero-knowledge signaling gateway serving the bootstrap page
-./dist/bin/cotilla-server -addr :8080 -web cotilla-bootstrap/dist
+./dist/bin/cotilla -addr :8080 -web cotilla-bootstrap/dist
 
 # 3. Terminal 2 — Start the headless P2P app seeder
-./dist/bin/cotilla-seeder \
-  -url ws://127.0.0.1:8080/ws \
+./dist/bin/cotilla \
+  -signaling ws://127.0.0.1:8080/ws \
   -bundle dist/apps/cotilla-svelte.html \
   -manifest dist/apps/cotilla-svelte.manifest.json \
   -health :8081
@@ -57,8 +57,8 @@ Open `http://localhost:8080/` in your browser. The minimalistic single-file boot
 Apps remain fully functional without a seeder by design:
 
 ```bash
-make server svelte-build
-./dist/bin/cotilla-server -addr :8080 -web svelte/build
+make cotilla svelte-build
+./dist/bin/cotilla -addr :8080 -web svelte/build
 ```
 
 ### Option C: Classic Static Web Client or 2-File Bootstrap
@@ -68,10 +68,10 @@ make server svelte-build
 make run
 
 # Or build and serve the strictly 2-file dist/bootstrap/ directory (index.html + cotilla.wasm)
-make server bootstrap
-./dist/bin/cotilla-server -addr :8080 -web dist/bootstrap
-./dist/bin/cotilla-seeder \
-  -url ws://127.0.0.1:8080/ws \
+make cotilla bootstrap
+./dist/bin/cotilla -addr :8080 -web dist/bootstrap
+./dist/bin/cotilla \
+  -signaling ws://127.0.0.1:8080/ws \
   -bundle dist/apps/cotilla-chat.html \
   -manifest dist/apps/cotilla-chat.manifest.json
 ```
@@ -82,12 +82,11 @@ All generated outputs live under `dist/` (`dist/bin/`, `dist/wasm/`, `dist/web/`
 
 ```bash
 # Run a standalone native overlay node
-make node && ./dist/bin/cotilla-node -signaling ws://127.0.0.1:8080/ws -port 8082
+make cotilla && ./dist/bin/cotilla -signaling ws://127.0.0.1:8080/ws -health 127.0.0.1:8082
 
 # Print embedded version metadata on any binary
-./dist/bin/cotilla-server -version
-./dist/bin/cotilla-seeder -print-version
-./dist/bin/cotilla-node -version
+./dist/bin/cotilla -version
+./dist/bin/cotilla-sign -version
 
 # Build the publishable @datf/cotilla-wasm package (cotilla.wasm, wasm_exec.js, package.json)
 make release-wasm VERSION=v0.1.0
@@ -95,9 +94,9 @@ make release-wasm VERSION=v0.1.0
 # Cross-compile multi-arch release binaries (pure Go, CGO_ENABLED=0)
 make release-bin VERSION=v0.1.0 TARGET_GOOS=linux TARGET_GOARCH=arm64
 
-# Enable opt-in pprof (/debug/pprof/goroutineleak and /debug/pprof/heap) on any binary:
-./dist/bin/cotilla-server -addr :8080 -web cotilla-bootstrap/dist -pprof 127.0.0.1:6060
-./dist/bin/cotilla-seeder -url ws://127.0.0.1:8080/ws -bundle dist/apps/cotilla-svelte.html -manifest dist/apps/cotilla-svelte.manifest.json -pprof 127.0.0.1:6061
+# Enable opt-in pprof (/debug/pprof/goroutineleak and /debug/pprof/heap):
+./dist/bin/cotilla -addr :8080 -web cotilla-bootstrap/dist -pprof 127.0.0.1:6060
+./dist/bin/cotilla -signaling ws://127.0.0.1:8080/ws -bundle dist/apps/cotilla-svelte.html -manifest dist/apps/cotilla-svelte.manifest.json -pprof 127.0.0.1:6061
 ```
 
 ---
@@ -106,7 +105,7 @@ make release-bin VERSION=v0.1.0 TARGET_GOOS=linux TARGET_GOARCH=arm64
 
 1. **Strict 1:1 `/ws` Gateway & Normal Overlay Peer:**
    - The signaling server's `/ws` endpoint (`coder/websocket`) is used **solely** to establish a single 1:1 WebRTC DataChannel between an arriving node and the gateway (`register → offer → answer → ok`), then `/ws` closes.
-   - Once the DataChannel is open, `cmd/server` participates as a normal overlay peer, retaining an anchor pool (`-min-anchors`, `-intro-anchors`) and forwarding overlay broadcasts with zero knowledge of rooms, keys, or payloads.
+   - Once the DataChannel is open, `cotilla` (in server mode) participates as a normal overlay peer, retaining an anchor pool (`-min-anchors`, `-intro-anchors`) and forwarding overlay broadcasts with zero knowledge of rooms, keys, or payloads.
 2. **Unified Routed `Packet` & `Port` Dispatch (`pkg/cotilla/packet.go`):**
    - All overlay, channel, transfer, app-seeding, DM, and call-signaling traffic flows as signed/encrypted routed `Packet` frames with explicit `Port` numbers:
      - **Overlay & HyParView:** `PortPeerRequest`, `PortPeerResponse`, `PortWebRTCSignal`, `PortRootIntro`, `PortAnchorSolicit`, `PortHyParViewShuffle`, `PortGroupDiscover`, `PortLeave`.
@@ -148,9 +147,9 @@ make release-bin VERSION=v0.1.0 TARGET_GOOS=linux TARGET_GOARCH=arm64
 - `pkg/cotilla/`: Core protocol library (crypto, routed `Packet`, `ExpandingBroadcaster`, HyParView overlay, MLS TreeKEM, SFrame keyring, ring buffer, attachments, app manifests).
 - `pkg/cotillartc/`: Native Pion WebRTC overlay (`PionTransport`) and secondary SFrame media transport (`CallMediaTransport`).
 - `wasm/`: Pure-protocol Go/WASM bridge (`GOOS=js GOARCH=wasm`).
-- `cmd/server/`: Zero-knowledge 1:1 `/ws` signaling gateway, overlay anchor peer, and gzip-aware static file server.
-- `cmd/seeder/`: Headless Ed25519 manifest signer (`-keygen`, `-sign`) and P2P app bundle seeder.
-- `cmd/node/`: Standalone native Cotilla overlay daemon.
+- `cmd/cotilla/`: Unified composable Cotilla daemon (signaling gateway, multi-app HTTP server, P2P app bundle seeder, and headless overlay node).
+- `cmd/cotilla-sign/`: Standalone Ed25519 publisher keygen, bundle signing, and verification CLI.
+- `internal/daemon/` & `internal/appsign/`: Shared daemon orchestration, 1:1 config/flag resolver (`conf.d` drop-ins), multi-app registry, and auto-signing engine.
 - `cmd/bootstrapgen/`: Generates the strictly 2-file `bootstrap/` (`index.html` + `cotilla.wasm`) and default signed chat bundle.
 - `cotilla-bootstrap/`: Single-file Vite bootstrap (`dist/index.html`) with Gzip-inlined `cotilla.wasm` (`DecompressionStream('gzip')`) and offline SFrame worker.
 - `svelte/`: Svelte 5 / Tailwind v4 web client (standalone SPA & single-file P2P bundle).
@@ -169,14 +168,14 @@ make test
 # Or fast short run:
 make bootstrap && go test -short -count=1 ./...
 
-# Race detector across core, server, seeder, and node
-go test -race -short -count=1 ./internal/perfcheck ./pkg/cotilla ./cmd/server ./cmd/seeder ./cmd/node
+# Race detector across core, signaling, appsign, and unified daemon
+go test -race -short -count=1 ./internal/perfcheck ./internal/signaling ./internal/appsign ./internal/daemon ./pkg/cotilla ./pkg/cotillartc
 
 # Full performance, capacity, hop-limit, HyParView island-prevention & Go 1.27 goroutineleak suite
 make perf
 
 # Svelte typecheck & unit/store/live-server tests
-make server && pnpm --prefix svelte check && pnpm --prefix svelte test
+make cotilla svelte-build && pnpm --prefix svelte check && pnpm --prefix svelte test
 
 # Full containerized multi-client Podman E2E test bench (native + Svelte seeder + browser interop)
 make testbench

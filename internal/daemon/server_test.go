@@ -1,4 +1,4 @@
-package main
+package daemon
 
 import (
 	"bytes"
@@ -428,7 +428,7 @@ func TestWithWasmMime_GzipServing(t *testing.T) {
 		t.Fatalf("failed to write test wasm file: %v", err)
 	}
 
-	handler := withWasmMime(http.FileServer(http.Dir(tempDir)))
+	handler := WithWasmMime(http.FileServer(http.Dir(tempDir)))
 	ts := httptest.NewServer(handler)
 	defer ts.Close()
 

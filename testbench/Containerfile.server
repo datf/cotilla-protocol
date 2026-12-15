@@ -1,8 +1,8 @@
 FROM docker.io/library/alpine:latest
 RUN apk add --no-cache ca-certificates
 WORKDIR /app
-COPY bin/cotilla-server /usr/local/bin/cotilla-server
+COPY bin/cotilla /usr/local/bin/cotilla
 COPY web /app/web
 EXPOSE 8080
-ENTRYPOINT ["/usr/local/bin/cotilla-server"]
+ENTRYPOINT ["/usr/local/bin/cotilla"]
 CMD ["-addr", ":8080", "-web", "/app/web"]

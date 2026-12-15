@@ -1,4 +1,4 @@
-package main
+package daemon
 
 import (
 	"context"
@@ -13,6 +13,7 @@ import (
 	"github.com/datf/cotilla-protocol/internal/perfcheck"
 	"github.com/datf/cotilla-protocol/internal/signaling"
 	cot "github.com/datf/cotilla-protocol/pkg/cotilla"
+	rtc "github.com/datf/cotilla-protocol/pkg/cotillartc"
 )
 
 // TestPerf_NodeDaemon_PeerExhaustionReconnectAndLeaks verifies against the production
@@ -45,7 +46,7 @@ func TestPerf_NodeDaemon_PeerExhaustionReconnectAndLeaks(t *testing.T) {
 	for i := 0; i < count; i++ {
 		idx := i
 		id, _ := cot.NewIdentity()
-		d := newNodeDaemon(id, wsURL, nil, roomID, roomKey, cot.Hooks{
+		d, err := NewNodeDaemon(id, wsURL, rtc.TransportOptions{}, roomID, roomKey, cot.Hooks{
 			OnMessage: func(env *cot.Envelope, plaintext []byte) {
 				var chat cot.ChatPayload
 				if json.Unmarshal(plaintext, &chat) == nil && chat.Text == probeText {
@@ -53,6 +54,9 @@ func TestPerf_NodeDaemon_PeerExhaustionReconnectAndLeaks(t *testing.T) {
 				}
 			},
 		})
+		if err != nil {
+			t.Fatal(err)
+		}
 		d.Start(ctx, 250*time.Millisecond)
 		daemons[i] = d
 	}

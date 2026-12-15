@@ -1,0 +1,55 @@
+name: "cotilla-webchat"
+arch: "all"
+platform: "linux"
+version: "${VERSION}"
+maintainer: "datf <https://github.com/datf/cotilla-protocol>"
+description: "Cotilla P2P encrypted web chat application (served via cotilla)"
+homepage: "https://github.com/datf/cotilla-protocol"
+license: "MIT"
+
+depends:
+  - cotilla
+
+contents:
+  - dst: /var/cotilla/webchat
+    type: dir
+    file_info:
+      owner: cotilla
+      group: cotilla
+      mode: 0750
+
+  - src: ../dist/pkg-stage/webchat/
+    dst: /var/cotilla/webchat
+    file_info:
+      owner: cotilla
+      group: cotilla
+
+  - src: ./50-webchat.conf
+    dst: /etc/cotilla/conf.d/50-webchat.conf
+    type: config|noreplace
+    file_info:
+      owner: root
+      group: cotilla
+      mode: 0640
+
+overrides:
+  deb:
+    scripts:
+      postinstall: ./scripts/webchat-postinstall-systemd.sh
+      postremove: ./scripts/webchat-postremove-systemd.sh
+  rpm:
+    scripts:
+      postinstall: ./scripts/webchat-postinstall-systemd.sh
+      postremove: ./scripts/webchat-postremove-systemd.sh
+  archlinux:
+    scripts:
+      postinstall: ./scripts/webchat-postinstall-systemd.sh
+      postremove: ./scripts/webchat-postremove-systemd.sh
+  apk:
+    scripts:
+      postinstall: ./scripts/webchat-postinstall-apk.sh
+      postremove: ./scripts/webchat-postremove-apk.sh
+
+apk:
+  scripts:
+    postupgrade: ./scripts/webchat-postinstall-apk.sh

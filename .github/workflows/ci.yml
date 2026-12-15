@@ -80,11 +80,11 @@ jobs:
         run: |
           python3 -c '
           import glob, json, yaml
-          for f in sorted(glob.glob(".github/**/*.yml", recursive=True) + glob.glob(".github/**/*.yaml", recursive=True) + ["packaging/nfpm.yaml"]):
+          for f in sorted(glob.glob(".github/**/*.yml", recursive=True) + glob.glob(".github/**/*.yaml", recursive=True) + ["packaging/nfpm.yaml", "packaging/nfpm-webchat.yaml"]):
               with open(f) as fp:
                   yaml.safe_load(fp)
               print("YAML OK:", f)
-          for f in ["wasm/package.json"]:
+          for f in ["wasm/package.json", "packaging/bootstrap-app.json"]:
               with open(f) as fp:
                   json.load(fp)
               print("JSON OK:", f)
@@ -160,7 +160,7 @@ jobs:
           node-version-file: 'svelte/package.json'
 
       - name: Install submodule dependencies and build web bundles
-        run: make init wasm server bootstrap-svelte svelte-build
+        run: make init wasm cotilla sign bootstrap-svelte svelte-build
 
       - name: Run Svelte typecheck and live server test
         run: |

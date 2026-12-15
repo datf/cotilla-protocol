@@ -1,4 +1,4 @@
-package main
+package daemon
 
 import (
 	"bytes"
@@ -1114,7 +1114,7 @@ func TestBootstrap_StrictlyTwoFilesAndInlinedWasmExec(t *testing.T) {
 
 func TestBootstrap_SignalingStaticServing(t *testing.T) {
 	fs := http.FileServer(http.Dir(filepath.Join("..", "..", "dist", "bootstrap")))
-	handler := withWasmMime(fs)
+	handler := WithWasmMime(fs)
 
 	// 1. GET / -> index.html
 	req, _ := http.NewRequest("GET", "/", nil)

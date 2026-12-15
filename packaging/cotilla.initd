@@ -1,16 +1,23 @@
 #!/sbin/openrc-run
 
-name="cotilla"
-description="Cotilla Zero-Knowledge WebRTC Signaling Gateway"
+instance="${RC_SVCNAME#cotilla.}"
+if [ "${instance}" = "${RC_SVCNAME}" ] || [ -z "${instance}" ]; then
+	cfgfile="/etc/cotilla/cotilla.conf"
+else
+	cfgfile="/etc/cotilla/${instance}.conf"
+fi
 
-cfgfile="/etc/cotilla/cotilla.conf"
-command="/usr/local/bin/cotilla-server"
+name="${RC_SVCNAME}"
+description="Cotilla Zero-Knowledge WebRTC Daemon (${RC_SVCNAME})"
+extra_started_commands="reload"
+
+command="/usr/local/bin/cotilla"
 command_args="-config ${cfgfile}"
 command_user="cotilla:cotilla"
 command_background="true"
 pidfile="/run/${RC_SVCNAME}.pid"
-output_log="/var/log/cotilla/cotilla.log"
-error_log="/var/log/cotilla/cotilla.log"
+output_log="/var/log/cotilla/${RC_SVCNAME}.log"
+error_log="/var/log/cotilla/${RC_SVCNAME}.log"
 
 depend() {
 	need net
@@ -19,4 +26,11 @@ depend() {
 
 start_pre() {
 	checkpath --directory --owner cotilla:cotilla --mode 0750 /var/log/cotilla
+	checkpath --directory --owner cotilla:cotilla --mode 0750 /var/lib/cotilla
+}
+
+reload() {
+	ebegin "Reloading ${RC_SVCNAME}"
+	start-stop-daemon --signal HUP --pidfile "${pidfile}"
+	eend $?
 }

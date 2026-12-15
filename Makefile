@@ -37,10 +37,10 @@ else
 CLIB_EXT := so
 endif
 
-.PHONY: all init submodules wasm web clib server seeder node bins \
+.PHONY: all init submodules wasm web clib cotilla sign bins \
 	bootstrap bootstrap-singlefile bootstrap-svelte svelte-bundle svelte-build svelte-test \
 	fyne fyne-test demo-web demo-native demos \
-	release-bin release-wasm release-clib package \
+	release-bin release-wasm release-clib package package-webchat \
 	fmt-check vet race test tests checks perf vendor vuln run tidy clean \
 	testbench testbench-up testbench-down testbench-test testbench-fyne
 
@@ -83,26 +83,21 @@ clib:
 	@mkdir -p $(CLIB_DIST)
 	CGO_ENABLED=1 $(GO) build -tags clib -buildmode=c-shared -trimpath -ldflags="$(LDFLAGS)" -o $(CLIB_DIST)/libcotilla.$(CLIB_EXT) ./clib
 
-## server: build the bootstrap/signaling/relay server into dist/bin/ (ADR-0008)
-server:
+## cotilla: build the unified composable cotilla daemon into dist/bin/
+cotilla:
 	@mkdir -p $(BIN_DIST)
-	CGO_ENABLED=0 $(GO) build -trimpath -ldflags="$(LDFLAGS)" -o $(BIN_DIST)/cotilla-server ./cmd/server
+	CGO_ENABLED=0 $(GO) build -trimpath -ldflags="$(LDFLAGS)" -o $(BIN_DIST)/cotilla ./cmd/cotilla
 
-## seeder: build the headless P2P app bundle distribution seeder CLI into dist/bin/
-seeder:
+## sign: build the standalone Ed25519 app bundle signing tool into dist/bin/
+sign:
 	@mkdir -p $(BIN_DIST)
-	CGO_ENABLED=0 $(GO) build -trimpath -ldflags="$(LDFLAGS)" -o $(BIN_DIST)/cotilla-seeder ./cmd/seeder
-
-## node: build the headless P2P node daemon into dist/bin/
-node:
-	@mkdir -p $(BIN_DIST)
-	CGO_ENABLED=0 $(GO) build -trimpath -ldflags="$(LDFLAGS)" -o $(BIN_DIST)/cotilla-node ./cmd/node
+	CGO_ENABLED=0 $(GO) build -trimpath -ldflags="$(LDFLAGS)" -o $(BIN_DIST)/cotilla-sign ./cmd/cotilla-sign
 
 ## bins: build all host Go binaries into dist/bin/
-bins: server seeder node
+bins: cotilla sign
 
 ## bootstrap: build strictly 2-file dist/bootstrap/ (index.html + cotilla.wasm) and signed chat bundle in dist/apps/
-bootstrap: wasm seeder
+bootstrap: wasm
 	@mkdir -p $(BOOTSTRAP_DIST) $(APPS_DIST) $(DEV_DIST)
 	@install -m 0644 $(WASM_DIST)/cotilla.wasm $(BOOTSTRAP_DIST)/cotilla.wasm
 	$(GO) run ./cmd/bootstrapgen
@@ -118,11 +113,11 @@ bootstrap-singlefile: bootstrap cotilla-bootstrap/node_modules/.package-lock.jso
 	@test "$$(ls -1 cotilla-bootstrap/dist | sort | tr '\n' ' ')" = "index.html " || (echo "ERROR: cotilla-bootstrap/dist/ must contain only index.html" && exit 1)
 
 ## svelte-bundle: build minimized single-file Svelte app and sign as cotilla-svelte into dist/apps/
-svelte-bundle: bootstrap seeder svelte/node_modules/.modules.yaml
+svelte-bundle: bootstrap sign svelte/node_modules/.modules.yaml
 	@mkdir -p $(APPS_DIST)
 	COTILLA_WASM_DIR="$(CURDIR)/$(WASM_DIST)" pnpm --prefix svelte run build:singlefile
 	@cp svelte/dist-singlefile/singlefile.html $(APPS_DIST)/cotilla-svelte.html
-	./$(BIN_DIST)/cotilla-seeder -sign -bundle $(APPS_DIST)/cotilla-svelte.html -app-id cotilla-svelte -key-file $(DEV_DIST)/publisher.json -out $(APPS_DIST)/cotilla-svelte.manifest.json
+	./$(BIN_DIST)/cotilla-sign -sign -bundle $(APPS_DIST)/cotilla-svelte.html -app-id cotilla-svelte -key-file $(DEV_DIST)/publisher.json -out $(APPS_DIST)/cotilla-svelte.manifest.json
 	@echo "Checking $(APPS_DIST)/cotilla-svelte.html bundle:"
 	@test -f $(APPS_DIST)/cotilla-svelte.html && test -f $(APPS_DIST)/cotilla-svelte.manifest.json || (echo "ERROR: missing svelte bundle or manifest" && exit 1)
 
@@ -139,7 +134,7 @@ svelte-build: wasm svelte/node_modules/.modules.yaml
 	COTILLA_WASM_DIR="$(CURDIR)/$(WASM_DIST)" pnpm --prefix svelte run build
 
 ## svelte-test: run Svelte typecheck and unit/store/live-server tests against local dist/wasm/
-svelte-test: server svelte-build
+svelte-test: cotilla svelte-build
 	COTILLA_WASM_DIR="$(CURDIR)/$(WASM_DIST)" pnpm --prefix svelte check
 	COTILLA_WASM_DIR="$(CURDIR)/$(WASM_DIST)" pnpm --prefix svelte test
 
@@ -155,8 +150,8 @@ fyne-test:
 	GOWORK=$(FYNE_GOWORK) $(GO) -C fyne test -short -count=1 ./...
 
 ## demo-web: generate and validate GitHub-ready animated demo SVG for the Svelte web client
-demo-web: server svelte-build
-	COTILLA_BIN="$(CURDIR)/$(BIN_DIST)/cotilla-server" $(MAKE) -C svelte demo
+demo-web: cotilla svelte-build
+	COTILLA_BIN="$(CURDIR)/$(BIN_DIST)/cotilla" $(MAKE) -C svelte demo
 
 ## demo-native: generate and validate headless animated demo SVG for the native Fyne client
 demo-native:
@@ -165,7 +160,7 @@ demo-native:
 ## demos: generate and validate animated demo SVGs for both Web and Native clients
 demos: demo-web demo-native
 
-## release-bin: cross-compile server, seeder, and node for TARGET_GOOS/TARGET_GOARCH into dist/release/
+## release-bin: cross-compile cotilla and cotilla-sign for TARGET_GOOS/TARGET_GOARCH into dist/release/
 release-bin:
 	@set -eu; \
 	os="$(TARGET_GOOS)"; arch="$(TARGET_GOARCH)"; \
@@ -174,9 +169,8 @@ release-bin:
 	stage="$(RELEASE_DIST)/stage-$$os-$$arch/$$base"; \
 	rm -rf "$(RELEASE_DIST)/stage-$$os-$$arch"; \
 	mkdir -p "$$stage"; \
-	CGO_ENABLED=0 GOOS="$$os" GOARCH="$$arch" $(GO) build -trimpath -ldflags="$(LDFLAGS)" -o "$$stage/cotilla-server$$ext" ./cmd/server; \
-	CGO_ENABLED=0 GOOS="$$os" GOARCH="$$arch" $(GO) build -trimpath -ldflags="$(LDFLAGS)" -o "$$stage/cotilla-seeder$$ext" ./cmd/seeder; \
-	CGO_ENABLED=0 GOOS="$$os" GOARCH="$$arch" $(GO) build -trimpath -ldflags="$(LDFLAGS)" -o "$$stage/cotilla-node$$ext" ./cmd/node; \
+	CGO_ENABLED=0 GOOS="$$os" GOARCH="$$arch" $(GO) build -trimpath -ldflags="$(LDFLAGS)" -o "$$stage/cotilla$$ext" ./cmd/cotilla; \
+	CGO_ENABLED=0 GOOS="$$os" GOARCH="$$arch" $(GO) build -trimpath -ldflags="$(LDFLAGS)" -o "$$stage/cotilla-sign$$ext" ./cmd/cotilla-sign; \
 	[ -f README.md ] && cp README.md "$$stage/"; \
 	[ -f LICENSE ] && cp LICENSE "$$stage/"; \
 	if [ "$$os" = "windows" ]; then \
@@ -233,13 +227,19 @@ release-clib: clib
 	fi; \
 	rm -rf "$(RELEASE_DIST)/stage-clib"
 
-## package: build Linux server packages (deb, rpm, archlinux, apk) via packaging/Makefile
+## package: build Linux cotilla packages (deb, rpm, archlinux, apk) via packaging/Makefile
 package:
-	$(MAKE) -C packaging \
+	$(MAKE) -C packaging package \
 		VERSION="$(VERSION)" COMMIT="$(COMMIT)" BUILD_DATE="$(BUILD_DATE)" \
 		$(if $(PACKAGER),PACKAGER="$(PACKAGER)") \
 		$(if $(GOARCH),GOARCH="$(GOARCH)") \
 		$(if $(BOOTSTRAP_HTML),BOOTSTRAP_HTML="$(BOOTSTRAP_HTML)")
+
+## package-webchat: build arch-independent cotilla-webchat packages (deb, rpm, archlinux, apk) via packaging/Makefile
+package-webchat:
+	$(MAKE) -C packaging package-webchat \
+		VERSION="$(VERSION)" COMMIT="$(COMMIT)" BUILD_DATE="$(BUILD_DATE)" \
+		$(if $(PACKAGER),PACKAGER="$(PACKAGER)")
 
 ## fmt-check: verify all Go files are formatted with gofmt
 fmt-check:
@@ -261,15 +261,15 @@ test: bootstrap
 
 ## race: run race condition detector
 race: bootstrap
-	$(GO) test -race -short -count=1 ./internal/perfcheck ./internal/signaling ./pkg/cotilla ./pkg/cotillartc ./cmd/server ./cmd/seeder ./cmd/node
+	$(GO) test -race -short -count=1 ./internal/perfcheck ./internal/signaling ./internal/appsign ./internal/daemon ./pkg/cotilla ./pkg/cotillartc
 
 ## perf: run full performance, capacity, hop-limit, island-prevention, and Go 1.27 goroutineleak suites
 perf:
-	$(GO) test -v -timeout 10m -run "TestPerf_|Benchmark" ./pkg/cotilla ./cmd/server ./cmd/seeder ./cmd/node
+	$(GO) test -v -timeout 10m -run "TestPerf_|Benchmark" ./pkg/cotilla ./internal/daemon
 
-## run: build the web assets + server and start it on :8080
-run: server web
-	./$(BIN_DIST)/cotilla-server -addr 0.0.0.0:8080 -web $(WEB_DIST)
+## run: build the web assets + cotilla daemon and start it on :8080
+run: cotilla web
+	./$(BIN_DIST)/cotilla -addr 0.0.0.0:8080 -web $(WEB_DIST)
 
 ## vendor: refresh the vendored dependency tree after a dependency change (ADR-0009)
 vendor:

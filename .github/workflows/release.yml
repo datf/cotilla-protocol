@@ -175,10 +175,65 @@ jobs:
           path: dist/packages/*
           if-no-files-found: error
 
+  package-webchat:
+    name: Package WebChat (${{ matrix.packager }}/all)
+    needs: [release-wasm]
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        packager: [deb, rpm, archlinux, apk]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          submodules: true
+
+      - name: Setup Go
+        uses: actions/setup-go@v7
+        with:
+          go-version-file: 'go.mod'
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          package_json_file: 'svelte/package.json'
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version-file: 'svelte/package.json'
+
+      - name: Download WASM package artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: wasm-artifacts
+          path: dist/wasm-artifacts
+
+      - name: Install nfpm
+        run: |
+          go install github.com/goreleaser/nfpm/v2/cmd/nfpm@latest
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+
+      - name: Build cotilla-webchat ${{ matrix.packager }} package
+        env:
+          VERSION: ${{ github.event_name == 'release' && github.event.release.tag_name || inputs.version }}
+        run: |
+          make package-webchat \
+            PACKAGER="${{ matrix.packager }}" \
+            VERSION="${VERSION}"
+
+      - name: Upload WebChat package artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: pkg-webchat-${{ matrix.packager }}
+          path: dist/packages/*
+          if-no-files-found: error
+
 
   build-linux-repos:
     name: Build Signed Linux Repo Bundle
-    needs: [package-linux]
+    needs: [package-linux, package-webchat]
     runs-on: ubuntu-latest
     steps:
       - name: Download Linux package artifacts
@@ -237,6 +292,11 @@ jobs:
           mkdir -p repo/rpm/x86_64 repo/rpm/aarch64
           cp pkgs/*x86_64.rpm repo/rpm/x86_64/
           cp pkgs/*aarch64.rpm repo/rpm/aarch64/
+          for f in pkgs/*noarch.rpm; do
+            [ -f "$f" ] || continue
+            cp "$f" repo/rpm/x86_64/
+            cp "$f" repo/rpm/aarch64/
+          done
 
           cat <<EOF > ~/.rpmmacros
           %_signature gpg
@@ -265,6 +325,11 @@ jobs:
           mkdir -p repo/arch/x86_64 repo/arch/aarch64
           cp pkgs/*x86_64.pkg.tar.zst repo/arch/x86_64/
           cp pkgs/*aarch64.pkg.tar.zst repo/arch/aarch64/
+          for f in pkgs/*-any.pkg.tar.zst; do
+            [ -f "$f" ] || continue
+            cp "$f" repo/arch/x86_64/
+            cp "$f" repo/arch/aarch64/
+          done
 
           for f in repo/arch/*/*.pkg.tar.zst; do
             gpg --batch --yes --detach-sign --local-user "$GPG_FPR" "$f"
@@ -291,6 +356,11 @@ jobs:
           mkdir -p repo/apk/x86_64 repo/apk/aarch64
           cp pkgs/*x86_64.apk repo/apk/x86_64/
           cp pkgs/*aarch64.apk repo/apk/aarch64/
+          for f in pkgs/*noarch.apk; do
+            [ -f "$f" ] || continue
+            cp "$f" repo/apk/x86_64/
+            cp "$f" repo/apk/aarch64/
+          done
           cp keys/datf@repos.datf.net.rsa.pub repo/apk/
 
           docker run --rm \
@@ -336,7 +406,7 @@ jobs:
   publish-release:
     name: Publish GitHub Release Assets
     runs-on: ubuntu-latest
-    needs: [releases-matrix, release-wasm, release-clib, package-linux, build-linux-repos]
+    needs: [releases-matrix, release-wasm, release-clib, package-linux, package-webchat, build-linux-repos]
     permissions:
       contents: write
     steps:

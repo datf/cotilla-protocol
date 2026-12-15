@@ -17,9 +17,8 @@ bin:
 	rm -rf web && cp -r ../dist/web ./web
 	mkdir -p web/svelte && cp ../dist/apps/cotilla-svelte-bootstrap.html ./web/svelte/index.html
 	rm -rf dist && mkdir -p dist && cp ../dist/apps/cotilla-svelte.html ../dist/apps/cotilla-svelte.manifest.json ../dist/dev/publisher.json ./dist/
-	CGO_ENABLED=0 go build -o bin/cotilla-server ../cmd/server
+	CGO_ENABLED=0 go build -o bin/cotilla ../cmd/cotilla
 	CGO_ENABLED=0 go build -o bin/cotilla-test-client ./client
-	CGO_ENABLED=0 go build -o bin/cotilla-seeder ../cmd/seeder
 	go build -o bin/runner ./runner
 	go build -o bin/runner-fyne ./runner-fyne
 

@@ -1,4 +1,4 @@
-package main
+package daemon
 
 import (
 	"context"
@@ -11,6 +11,7 @@ import (
 
 	"github.com/datf/cotilla-protocol/internal/signaling"
 	cot "github.com/datf/cotilla-protocol/pkg/cotilla"
+	rtc "github.com/datf/cotilla-protocol/pkg/cotillartc"
 )
 
 // TestNodeDaemon_PureWebRTCSignalingAndMultiChannelMLS tests end-to-end across 4 real NodeDaemons
@@ -57,7 +58,7 @@ func TestNodeDaemon_PureWebRTCSignalingAndMultiChannelMLS(t *testing.T) {
 		ids[i] = id
 		ch := make(chan peerMsg, 16)
 		recvCh[i] = ch
-		d := newNodeDaemon(id, wsURL, nil, alphaID, alphaKey, cot.Hooks{
+		d, err := NewNodeDaemon(id, wsURL, rtc.TransportOptions{}, alphaID, alphaKey, cot.Hooks{
 			OnMessage: func(env *cot.Envelope, plaintext []byte) {
 				var p cot.ChatPayload
 				if json.Unmarshal(plaintext, &p) == nil {
@@ -65,6 +66,9 @@ func TestNodeDaemon_PureWebRTCSignalingAndMultiChannelMLS(t *testing.T) {
 				}
 			},
 		})
+		if err != nil {
+			t.Fatal(err)
+		}
 		daemons[i] = d
 		defer d.Close()
 	}

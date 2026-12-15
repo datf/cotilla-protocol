@@ -16,13 +16,13 @@ services:
     environment:
       - COTILLA_STUN=
     command:
-      - "-url"
+      - "-signaling"
       - "ws://signaling:8080/ws"
       - "-bundle"
       - "/app/dist/cotilla-svelte.html"
       - "-manifest"
       - "/app/dist/cotilla-svelte.manifest.json"
-      - "-key-file"
+      - "-publisher-key"
       - "/app/dist/publisher.json"
       - "-health"
       - ":8081"

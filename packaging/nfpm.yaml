@@ -3,7 +3,7 @@ arch: "${GOARCH}"
 platform: "linux"
 version: "${VERSION}"
 maintainer: "datf <https://github.com/datf/cotilla-protocol>"
-description: "Cotilla ephemeral, zero-knowledge WebRTC signaling gateway server"
+description: "Cotilla unified ephemeral, zero-knowledge WebRTC daemon and app signing tool"
 homepage: "https://github.com/datf/cotilla-protocol"
 license: "MIT"
 
@@ -11,12 +11,24 @@ depends:
   - ca-certificates
 
 contents:
-  - src: ../dist/pkg-stage/cotilla-server
-    dst: /usr/local/bin/cotilla-server
+  - src: ../dist/pkg-stage/cotilla
+    dst: /usr/local/bin/cotilla
+    file_info:
+      mode: 0755
+
+  - src: ../dist/pkg-stage/cotilla-sign
+    dst: /usr/local/bin/cotilla-sign
     file_info:
       mode: 0755
 
   - dst: /etc/cotilla
+    type: dir
+    file_info:
+      owner: root
+      group: cotilla
+      mode: 0750
+
+  - dst: /etc/cotilla/conf.d
     type: dir
     file_info:
       owner: root
@@ -38,17 +50,36 @@ contents:
       group: cotilla
       mode: 0750
 
+  - dst: /var/cotilla/bootstrap
+    type: dir
+    file_info:
+      owner: cotilla
+      group: cotilla
+      mode: 0750
+
   - src: ../dist/pkg-stage/index.html
-    dst: /var/cotilla/index.html
+    dst: /var/cotilla/bootstrap/index.html
     type: config|noreplace
     file_info:
       owner: cotilla
       group: cotilla
       mode: 0644
 
-  # systemd unit (Debian, RPM, Arch Linux)
+  - src: ./bootstrap-app.json
+    dst: /var/cotilla/bootstrap/app.json
+    file_info:
+      owner: cotilla
+      group: cotilla
+      mode: 0644
+
+  # systemd units (Debian, RPM, Arch Linux)
   - src: ./cotilla.service
     dst: /etc/systemd/system/cotilla.service
+    packager: deb
+    file_info:
+      mode: 0644
+  - src: ./cotilla@.service
+    dst: /etc/systemd/system/cotilla@.service
     packager: deb
     file_info:
       mode: 0644
@@ -57,8 +88,18 @@ contents:
     packager: rpm
     file_info:
       mode: 0644
+  - src: ./cotilla@.service
+    dst: /etc/systemd/system/cotilla@.service
+    packager: rpm
+    file_info:
+      mode: 0644
   - src: ./cotilla.service
     dst: /etc/systemd/system/cotilla.service
+    packager: archlinux
+    file_info:
+      mode: 0644
+  - src: ./cotilla@.service
+    dst: /etc/systemd/system/cotilla@.service
     packager: archlinux
     file_info:
       mode: 0644

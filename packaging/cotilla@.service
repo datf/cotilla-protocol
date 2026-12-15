@@ -1,0 +1,24 @@
+[Unit]
+Description=Cotilla Daemon Instance (%i)
+Documentation=https://github.com/datf/cotilla-protocol
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=cotilla
+Group=cotilla
+ExecStart=/usr/local/bin/cotilla -config /etc/cotilla/%i.conf
+ExecReload=/bin/kill -HUP $MAINPID
+Restart=on-failure
+RestartSec=5s
+
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadOnlyPaths=/etc/cotilla /var/cotilla
+StateDirectory=cotilla
+
+[Install]
+WantedBy=multi-user.target
