@@ -1,182 +1,120 @@
-# Cotilla — Ephemeral E2EE WebRTC Burner Rooms
+# Cotilla
 
-Cotilla ("gossip" in Spanish) is a lightweight, zero-knowledge, end-to-end encrypted peer-to-peer protocol and application suite built on WebRTC DataChannels and media streams.
+Privacy should not mean trusting someone else's server with your messages.
 
-It is designed for **ephemeral burner rooms** and **P2P-seeded web apps**: temporary, highly private spaces for 2 to 300+ peers to chat, exchange files, share encrypted audio/video, and bootstrap signed single-file web apps over the mesh with zero server persistence.
+Cotilla lets you chat, share files, and make voice or video calls without storing anything on a third-party server. No accounts required. No message database. No ads. No tracking pixels.
 
-### Demo:
+Clean. Direct. Fast. Reliable.
 
-- **Web Client (`svelte/` / `p2p-chat-web-client`)**: See [`svelte/docs/demo.svg`](svelte/docs/demo.svg) (regenerated via `make demo-web`).
-- **Native Client (`fyne/` / `p2p-chat-native-client`)**: See [`fyne/docs/demo.svg`](fyne/docs/demo.svg) (regenerated via `make demo-native`).
+You only need a small signaling server to act as a doorway into the network. Once two devices find each other, the server steps out of the way. Everything else goes straight peer-to-peer over WebRTC and is end-to-end encrypted with [RFC 9420](https://www.rfc-editor.org/rfc/rfc9420.html) (MLS). When everyone leaves a room, it is gone.
 
----
-
-## 1. Quick Start: Launching Server, Bootstrap, Seeder & Svelte App
-
-### Prerequisites
-- **Node.js & pnpm** (for `svelte/` and `cotilla-bootstrap/` git submodules)
-- **Podman & podman-compose** (optional, for `make testbench`)
-
-### Initial Setup (Git Submodules & JS Dependencies)
-
-`svelte/` and `cotilla-bootstrap/` are git submodules. After cloning (or if you cloned without `--recurse-submodules`), initialize submodules and install JS dependencies once:
-
-```bash
-# Initialize submodules and install pnpm/npm dependencies in svelte/ and cotilla-bootstrap/
-make init
-
-# Or initialize git submodules only (without running npm/pnpm install)
-make submodules
-```
-
-> [!NOTE]
-> JS build targets (`make svelte-bundle`, `make bootstrap-singlefile`, `make bootstrap-svelte`, `make all`) also lazily initialize missing submodules and re-run `pnpm install --frozen-lockfile` / `npm ci` only when `node_modules` is missing or a lockfile changes. Pure Go targets (`make test`, `make server`, `make seeder`, `make bootstrap`) never invoke `npm`/`pnpm`.
-
-### Option A: Seed the Single-File Svelte App via Bootstrap + Seeder (Recommended)
-
-```bash
-# 1. Build cotilla, cotilla-sign, signed Svelte single-file bundle,
-#    and single-file gzip-WASM bootstrap (cotilla-bootstrap/dist/index.html + dist/apps/)
-make bins bootstrap-svelte
-
-# 2. Terminal 1 — Start the zero-knowledge signaling gateway serving the bootstrap page
-./dist/bin/cotilla -addr :8080 -web cotilla-bootstrap/dist
-
-# 3. Terminal 2 — Start the headless P2P app seeder
-./dist/bin/cotilla \
-  -signaling ws://127.0.0.1:8080/ws \
-  -bundle dist/apps/cotilla-svelte.html \
-  -manifest dist/apps/cotilla-svelte.manifest.json \
-  -health :8081
-```
-
-Open `http://localhost:8080/` in your browser. The minimalistic single-file bootstrap decompresses `cotilla.wasm` with the browser's built-in `DecompressionStream('gzip')`, opens a 1:1 WebRTC DataChannel to the signaling gateway, discovers the app seeder over the Cotilla mesh, verifies the Ed25519 manifest signature (`name`, `version`, `validSignatures`), downloads the Svelte bundle P2P, and launches the app while preserving `#room=...&key=...` URL hashes.
-
-### Option B: Run the Svelte App Standalone (No Seeder Required)
-
-Apps remain fully functional without a seeder by design:
-
-```bash
-make cotilla svelte-build
-./dist/bin/cotilla -addr :8080 -web svelte/build
-```
-
-### Option C: Classic Static Web Client or 2-File Bootstrap
-
-```bash
-# Serve the classic web client staged into dist/web/ (serves /cotilla.wasm gzipped automatically)
-make run
-
-# Or build and serve the strictly 2-file dist/bootstrap/ directory (index.html + cotilla.wasm)
-make cotilla bootstrap
-./dist/bin/cotilla -addr :8080 -web dist/bootstrap
-./dist/bin/cotilla \
-  -signaling ws://127.0.0.1:8080/ws \
-  -bundle dist/apps/cotilla-chat.html \
-  -manifest dist/apps/cotilla-chat.manifest.json
-```
-
-### Optional: Native Overlay Node, Build Artifacts & Live Go 1.27 `pprof` Diagnostics
-
-All generated outputs live under `dist/` (`dist/bin/`, `dist/wasm/`, `dist/web/`, `dist/bootstrap/`, `dist/apps/`, `dist/clib/`, `dist/dev/`, `dist/release/`):
-
-```bash
-# Run a standalone native overlay node
-make cotilla && ./dist/bin/cotilla -signaling ws://127.0.0.1:8080/ws -health 127.0.0.1:8082
-
-# Print embedded version metadata on any binary
-./dist/bin/cotilla -version
-./dist/bin/cotilla-sign -version
-
-# Build the publishable @datf/cotilla-wasm package (cotilla.wasm, wasm_exec.js, package.json)
-make release-wasm VERSION=v0.1.0
-
-# Cross-compile multi-arch release binaries (pure Go, CGO_ENABLED=0)
-make release-bin VERSION=v0.1.0 TARGET_GOOS=linux TARGET_GOARCH=arm64
-
-# Enable opt-in pprof (/debug/pprof/goroutineleak and /debug/pprof/heap):
-./dist/bin/cotilla -addr :8080 -web cotilla-bootstrap/dist -pprof 127.0.0.1:6060
-./dist/bin/cotilla -signaling ws://127.0.0.1:8080/ws -bundle dist/apps/cotilla-svelte.html -manifest dist/apps/cotilla-svelte.manifest.json -pprof 127.0.0.1:6061
-```
+![Cotilla Web Client Demo](https://raw.githubusercontent.com/datf/p2p-chat-web-client/master/docs/demo.svg)
 
 ---
 
-## 2. Core Protocol Architecture (Meshtastic-Inspired Gossip + HyParView + MLS)
+## Install the Signaling Server
 
-1. **Strict 1:1 `/ws` Gateway & Normal Overlay Peer:**
-   - The signaling server's `/ws` endpoint (`coder/websocket`) is used **solely** to establish a single 1:1 WebRTC DataChannel between an arriving node and the gateway (`register → offer → answer → ok`), then `/ws` closes.
-   - Once the DataChannel is open, `cotilla` (in server mode) participates as a normal overlay peer, retaining an anchor pool (`-min-anchors`, `-intro-anchors`) and forwarding overlay broadcasts with zero knowledge of rooms, keys, or payloads.
-2. **Unified Routed `Packet` & `Port` Dispatch (`pkg/cotilla/packet.go`):**
-   - All overlay, channel, transfer, app-seeding, DM, and call-signaling traffic flows as signed/encrypted routed `Packet` frames with explicit `Port` numbers:
-     - **Overlay & HyParView:** `PortPeerRequest`, `PortPeerResponse`, `PortWebRTCSignal`, `PortRootIntro`, `PortAnchorSolicit`, `PortHyParViewShuffle`, `PortGroupDiscover`, `PortLeave`.
-     - **Channel & MLS:** `PortChat`, `PortGroupPeerInfo`, `PortEpochCommit`, `PortSyncReq`, `PortSyncRes`.
-     - **Attachments & App Seeding:** `PortAttachMeta`, `PortChunkReq`, `PortChunkRes`, `PortAppInviteReq`, `PortAppManifestReq`, `PortAppManifestRes`.
-     - **1:1 DMs & Secondary A/V Calls:** `PortDirectInvite`, `PortDirectInviteRes`, `PortDM`, `PortCallCtrl`, `PortCallSig`.
-   - Outer packets currently use JSON for readability; binary Protobuf migration is tracked in [`TODO.md`](TODO.md).
-3. **Expanding-Ring Broadcasts & HyParView Self-Repair (`broadcast.go`, `hyparview.go`):**
-   - Broadcasts (`ExpandingBroadcaster`) start with a short TTL and small fanout, doubling TTL and fanout every `2 * TTL` if unanswered.
-   - **Public Groups** (including PSK-encrypted app seeder groups addressed by `ChannelHash`) target **2 connected peers** with a longer TTL (`PublicGroupTTL = 6`).
-   - **Private MLS Groups** target **6 connected peers** with a shorter TTL (`PrivateGroupTTL = 3`) and periodic HyParView random-walk shuffling (`RemainingHops`) to prevent network islands.
-   - If a node loses all active peers (`len(live) == 0`), `OnAnchorDeficit` automatically triggers signaling reconnection—even in `fallbackMode`.
-4. **URL Hash Keying, RFC 9420 TreeKEM MLS & Signed Invites:**
-   - Room IDs and 256-bit keys live exclusively in the URL hash fragment (`#room=<uuid>&key=<base64>`).
-   - Private rooms use RFC 9420 TreeKEM (Left-Balanced Binary Trees + single-shot HPKE `DHKEM(X25519, HKDF-SHA256)` + `XChaCha20-Poly1305`) for continuous asymmetric ratcheting (PFS + PCS), `GroupContext` binding, signed `ChannelInvite` delegation chains with 15-minute `InviteTTL`, and cryptographic lockout on eviction (`EvictPeer`).
-   - Retained epoch keys and commit history are bounded (`maxRetainedEpochs = 256`), and evicted ring-buffer pointers are zeroed for GC.
-5. **Bounded Ring-Buffer Catch-Up (`sync.go`, `ringbuffer.go`):**
-   - Each peer retains the last 200 messages (or 15 minutes `MessageTTL`) in an in-memory `RingBuffer`.
-   - Reconnecting peers run an expanding-ring targeted sync ($1 \to 2 \to 4 \to 8 \dots$ peers every 1.5s) with `SyncRequest.KnownIDs` bounded to `max(RingBufferCapacity*2, 400)`, keeping sync payloads compact even after thousands of messages.
-6. **On-Demand Attachments & Swarm Seeding (`transfer.go`):**
-   - Senders announce only `PortAttachMeta`; chunks (64 KB) are downloaded strictly on demand using a sliding window (`chunkPipelineWindow = 16`, ~1 MB in flight) and zero-copy `Uint8Array` WASM transfers.
-   - Every downloading peer immediately acts as a swarm seeder.
-7. **MLS-Scoped Secondary WebRTC A/V & Inner SFrame (RFC 9605):**
-   - Primary overlay `RTCPeerConnection`s are **DataChannel-only**.
-   - Audio, camera, and screen calls use dedicated direct secondary `RTCPeerConnection`s scoped per `(scopeID, peerAddr)` and double-encrypted with **RFC 9605 SFrame (`AES_128_GCM_SHA256_128`)** keyed from RFC 9420 `MLS-Exporter("cotilla sframe v1", ...)` inside DTLS-SRTP (`web/sframe-worker.js` + `pkg/cotillartc.CallMediaTransport`).
-8. **1:1 Direct Messages:**
-   - Modeled as isolated 2-peer burner rooms established via Noise_IK forward-secret `PortDirectInvite` (`cotilla-invite-v2`), unaffected by group channel evictions.
+Pick your Linux distribution below. These commands install the `cotilla` service using signed packages.
 
----
+> Want the web chat served right away on the same server? Add `cotilla-webchat` to the install command (for example, `sudo apt-get install -y cotilla cotilla-webchat`).
 
-## 3. Portability & Repository Layout
-
-| Target | Host Environment | WebRTC Transport |
-| :--- | :--- | :--- |
-| **Native** | Go CLI, servers, daemons (`cmd/`) | `pion/webrtc/v4` (`pkg/cotillartc`) |
-| **Browser (WASM)** | Browsers (`web/`, `svelte/`, `cotilla-bootstrap/`) | Native JS `RTCPeerConnection`; lightweight `cotilla.wasm` (zero Pion/HTTP/TLS deps, gzip-compressed) |
-| **Foreign Native** | iOS, Android, C/C++ (`clib/`) | `-buildmode=c-shared` (`libcotilla.so`) |
-
-- `pkg/cotilla/`: Core protocol library (crypto, routed `Packet`, `ExpandingBroadcaster`, HyParView overlay, MLS TreeKEM, SFrame keyring, ring buffer, attachments, app manifests).
-- `pkg/cotillartc/`: Native Pion WebRTC overlay (`PionTransport`) and secondary SFrame media transport (`CallMediaTransport`).
-- `wasm/`: Pure-protocol Go/WASM bridge (`GOOS=js GOARCH=wasm`).
-- `cmd/cotilla/`: Unified composable Cotilla daemon (signaling gateway, multi-app HTTP server, P2P app bundle seeder, and headless overlay node).
-- `cmd/cotilla-sign/`: Standalone Ed25519 publisher keygen, bundle signing, and verification CLI.
-- `internal/daemon/` & `internal/appsign/`: Shared daemon orchestration, 1:1 config/flag resolver (`conf.d` drop-ins), multi-app registry, and auto-signing engine.
-- `cmd/bootstrapgen/`: Generates the strictly 2-file `bootstrap/` (`index.html` + `cotilla.wasm`) and default signed chat bundle.
-- `cotilla-bootstrap/`: Single-file Vite bootstrap (`dist/index.html`) with Gzip-inlined `cotilla.wasm` (`DecompressionStream('gzip')`) and offline SFrame worker.
-- `svelte/`: Svelte 5 / Tailwind v4 web client (standalone SPA & single-file P2P bundle).
-- `internal/perfcheck/`: Go 1.27 `goroutineleak` assertions, heap snapshots, and BFS graph topology analyzer.
-- `testbench/`: Podman containerized multi-client native + Chromium E2E test bench.
-
----
-
-## 4. Testing & Performance Verification
-
-See [`TESTING.md`](TESTING.md) for the complete testing guide.
+### Debian / Ubuntu
 
 ```bash
-# Go unit & protocol tests (automatically builds bootstrap/ prerequisites)
-make test
-# Or fast short run:
-make bootstrap && go test -short -count=1 ./...
-
-# Race detector across core, signaling, appsign, and unified daemon
-go test -race -short -count=1 ./internal/perfcheck ./internal/signaling ./internal/appsign ./internal/daemon ./pkg/cotilla ./pkg/cotillartc
-
-# Full performance, capacity, hop-limit, HyParView island-prevention & Go 1.27 goroutineleak suite
-make perf
-
-# Svelte typecheck & unit/store/live-server tests
-make cotilla svelte-build && pnpm --prefix svelte check && pnpm --prefix svelte test
-
-# Full containerized multi-client Podman E2E test bench (native + Svelte seeder + browser interop)
-make testbench
+sudo apt-get update
+sudo apt-get install -y --no-install-recommends ca-certificates curl
+sudo install -d -m 0755 /usr/share/keyrings
+curl -fsSL https://deb.repos.datf.net/repo.gpg | sudo tee /usr/share/keyrings/datf.gpg > /dev/null
+printf 'Types: deb\nURIs: https://deb.repos.datf.net\nSuites: stable\nComponents: main\nSigned-By: /usr/share/keyrings/datf.gpg\n' \
+  | sudo tee /etc/apt/sources.list.d/datf.sources > /dev/null
+sudo apt-get update
+sudo apt-get install -y --no-install-recommends cotilla
 ```
+
+### Fedora
+
+```bash
+printf '[datf]\nname=DATF RPM Repo\nbaseurl=https://rpm.repos.datf.net/$basearch\nenabled=1\ngpgcheck=1\nrepo_gpgcheck=1\ngpgkey=https://rpm.repos.datf.net/gpg.key\n' \
+  | sudo tee /etc/yum.repos.d/datf.repo > /dev/null
+sudo dnf install -y cotilla
+```
+
+### Arch Linux
+
+```bash
+curl -fsSL https://arch.repos.datf.net/gpg.key -o /tmp/datf.gpg
+FPR=$(gpg --show-keys --with-colons /tmp/datf.gpg | awk -F: '/^fpr:/ {print $10; exit}')
+sudo pacman-key --add /tmp/datf.gpg
+sudo pacman-key --lsign-key "$FPR"
+rm -f /tmp/datf.gpg
+printf '\n[datf]\nSigLevel = Required DatabaseRequired\nServer = https://arch.repos.datf.net/$arch\n' \
+  | sudo tee -a /etc/pacman.conf > /dev/null
+sudo pacman -Syu cotilla
+```
+
+### Alpine Linux
+
+*(Uses `doas`. If you use `sudo` or a root shell, swap `doas` accordingly.)*
+
+```sh
+wget -qO- https://apk.repos.datf.net/datf@repos.datf.net.rsa.pub \
+  | doas tee /etc/apk/keys/datf@repos.datf.net.rsa.pub > /dev/null
+echo "https://apk.repos.datf.net" | doas tee -a /etc/apk/repositories > /dev/null
+doas apk add --no-cache cotilla
+```
+
+### Start It Up
+
+1. Start the service:
+   - Debian / Ubuntu / Fedora / Arch: `sudo systemctl enable --now cotilla`
+   - Alpine: `doas rc-service cotilla start`
+2. Open UDP port `49265` in your firewall for direct WebRTC connections.
+3. Put an HTTPS reverse proxy (like Caddy or Nginx) in front of `localhost:49265`. Browsers require HTTPS (`wss://`) for WebRTC audio and video calls.
+
+---
+
+## Run the Web Client
+
+You have two quick options:
+
+**Option 1 — Serve it directly from your server (easiest):**  
+Install the `cotilla-webchat` package alongside `cotilla`. Your server automatically switches `/` to the web chat app. Open `https://your-domain/` in any browser and start a room.
+
+**Option 2 — Seed the web app peer-to-peer:**  
+Keep the tiny bootstrap page on your server and run a seeder node anywhere with the single-file Svelte bundle:
+
+```bash
+cotilla \
+  -signaling wss://your-domain/ws \
+  -bundle cotilla-svelte.html \
+  -manifest cotilla-svelte.manifest.json
+```
+
+If you omit `-manifest` and pass `-publisher-key publisher.json`, `cotilla` signs the bundle automatically. To build the bundle yourself from source, see [`READ_MORE.md`](READ_MORE.md).
+
+---
+
+## Use the Native Client
+
+Grab the desktop or mobile build from the [native client repo](https://github.com/datf/p2p-chat-native-client), then point it at your signaling server:
+
+1. Open **Cotilla** and click **Settings** (bottom right).
+2. Select **Network & Appearance**.
+3. Set **Signaling Gateway** to `wss://your-domain/ws`.
+4. Click **Save**.
+
+Now click **Create Burner Room** and share the invite link or QR code. Anyone connected to the same gateway can join right away.
+
+You can also pass the gateway from the command line:
+
+```bash
+Cotilla --signaling wss://your-domain/ws
+```
+
+![Cotilla Native Client Demo](https://raw.githubusercontent.com/datf/p2p-chat-native-client/master/docs/demo.svg)
+
+---
+
+## Want the Technical Details?
+
+Protocol architecture, TreeKEM MLS internals, HyParView routing, building from source, WASM/C libraries, and the full test suite are documented in [`READ_MORE.md`](READ_MORE.md).
