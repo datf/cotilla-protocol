@@ -514,14 +514,9 @@ async function runFyneMixedMeshE2E() {
     ]);
     await Promise.all([clickButtonByText(p1, "Group Call"), clickButtonByText(p2, "Group Call"), clickButtonByText(p3, "Group Call")]);
     await Promise.all([
-      p1.waitForSelector('button[title="Enable Microphone"]', { visible: true, timeout: 10000 }),
-      p2.waitForSelector('button[title="Enable Microphone"]', { visible: true, timeout: 10000 }),
-      p3.waitForSelector('button[title="Enable Microphone"]', { visible: true, timeout: 10000 }),
-    ]);
-    await Promise.all([
-      clickButtonByTitle(p1, "Enable Microphone"),
-      clickButtonByTitle(p2, "Enable Microphone"),
-      clickButtonByTitle(p3, "Enable Microphone"),
+      p1.waitForSelector('button[title="Mute Microphone"]', { visible: true, timeout: 10000 }),
+      p2.waitForSelector('button[title="Mute Microphone"]', { visible: true, timeout: 10000 }),
+      p3.waitForSelector('button[title="Mute Microphone"]', { visible: true, timeout: 10000 }),
     ]);
     await clickButtonByTitle(p1, "Turn On Camera");
 

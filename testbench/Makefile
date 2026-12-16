@@ -1,7 +1,7 @@
 PODMAN ?= podman
 COMPOSE ?= podman compose
 
-.PHONY: all bin build up down test test-svelte test-browser test-fyne-runner test-fyne-browser test-fyne-av-identity test-fyne clean logs
+.PHONY: all bin build up down test test-svelte test-audio-layout test-browser test-fyne-runner test-fyne-browser test-fyne-av-identity test-fyne clean logs
 
 all: build
 	$(COMPOSE) down -v
@@ -41,7 +41,10 @@ test: bin
 test-svelte:
 	$(PODMAN) run --rm --network testbench_cotilla-bench -e SERVER_URL=http://cotilla-signaling:8080 -e SVELTE_URL=http://cotilla-signaling:8080/svelte/ -e SEEDER_URL=http://cotilla-seeder:8081 -e NATIVE_ALICE_URL=http://cotilla-alice:8080 -e NATIVE_BOB_URL=http://cotilla-bob:8080 -e NATIVE_CHARLIE_URL=http://cotilla-charlie:8080 cotilla-browser:testbench test_svelte.js
 
-test-browser: test-svelte
+test-audio-layout:
+	$(PODMAN) run --rm --network testbench_cotilla-bench -e SERVER_URL=http://cotilla-signaling:8080 -e SVELTE_URL=http://cotilla-signaling:8080/svelte/ -e SEEDER_URL=http://cotilla-seeder:8081 cotilla-browser:testbench test_audio_and_layout.js
+
+test-browser: test-svelte test-audio-layout
 	$(PODMAN) run --rm --network testbench_cotilla-bench -e SERVER_URL=http://cotilla-signaling:8080 -e NATIVE_ALICE_URL=http://cotilla-alice:8080 -e NATIVE_BOB_URL=http://cotilla-bob:8080 -e NATIVE_CHARLIE_URL=http://cotilla-charlie:8080 cotilla-browser:testbench test.js
 
 test-fyne-runner:

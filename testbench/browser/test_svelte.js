@@ -677,14 +677,9 @@ async function runSvelteE2E() {
     ]);
 
     await Promise.all([
-      p1.waitForSelector('button[title="Enable Microphone"]', { visible: true, timeout: 10000 }),
-      p2.waitForSelector('button[title="Enable Microphone"]', { visible: true, timeout: 10000 }),
-      p4.waitForSelector('button[title="Enable Microphone"]', { visible: true, timeout: 10000 }),
-    ]);
-    await Promise.all([
-      clickButtonByTitle(p1, "Enable Microphone"),
-      clickButtonByTitle(p2, "Enable Microphone"),
-      clickButtonByTitle(p4, "Enable Microphone"),
+      p1.waitForSelector('button[title="Mute Microphone"]', { visible: true, timeout: 10000 }),
+      p2.waitForSelector('button[title="Mute Microphone"]', { visible: true, timeout: 10000 }),
+      p4.waitForSelector('button[title="Mute Microphone"]', { visible: true, timeout: 10000 }),
     ]);
     await clickButtonByTitle(p1, "Turn On Camera");
 
@@ -831,14 +826,9 @@ async function runSvelteE2E() {
       clickButtonByText(mp3, "Group Call"),
     ]);
     await Promise.all([
-      mp1.waitForSelector('button[title="Enable Microphone"]', { visible: true, timeout: 10000 }),
-      mp2.waitForSelector('button[title="Enable Microphone"]', { visible: true, timeout: 10000 }),
-      mp3.waitForSelector('button[title="Enable Microphone"]', { visible: true, timeout: 10000 }),
-    ]);
-    await Promise.all([
-      clickButtonByTitle(mp1, "Enable Microphone"),
-      clickButtonByTitle(mp2, "Enable Microphone"),
-      clickButtonByTitle(mp3, "Enable Microphone"),
+      mp1.waitForSelector('button[title="Mute Microphone"]', { visible: true, timeout: 10000 }),
+      mp2.waitForSelector('button[title="Mute Microphone"]', { visible: true, timeout: 10000 }),
+      mp3.waitForSelector('button[title="Mute Microphone"]', { visible: true, timeout: 10000 }),
     ]);
     await clickButtonByTitle(mp1, "Turn On Camera");
 

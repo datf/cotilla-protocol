@@ -1305,7 +1305,9 @@
           try {
             await entry.audioSender.replaceTrack(wantAudio);
             await this._applyAudioSenderParameters(entry.audioSender);
-          } catch {}
+          } catch (err) {
+            console.warn("[cotilla] audio replaceTrack failed", err);
+          }
         }
         const camSender = entry.camSender || entry.videoSender;
         if (camSender && typeof camSender.replaceTrack === "function") {
@@ -2045,6 +2047,7 @@
           scopeID: entry.scopeID,
           peerAddr: entry.peerAddr,
           state: entry.pc ? entry.pc.connectionState : "unknown",
+          audioSenderTrackId: entry.audioSender?.track?.id || null,
           framesDecoded,
           framesSent,
           inboundAudioBytes,
@@ -2052,9 +2055,16 @@
         });
       }
 
+      const audioSenderTrackIds = {};
+      for (const p of peers) {
+        audioSenderTrackIds[p.peerAddr] = p.audioSenderTrackId;
+      }
+
       return {
         activeCallScopes: Array.from(this.activeCalls.keys()),
         secondaryPeerCount: peers.length,
+        localAudioTrackId: this._localAudioTrack?.id || null,
+        audioSenderTrackIds,
         sframe: workerStats,
         peers,
       };
