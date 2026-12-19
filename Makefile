@@ -138,7 +138,7 @@ svelte-test: cotilla svelte-build
 	COTILLA_WASM_DIR="$(CURDIR)/$(WASM_DIST)" pnpm --prefix svelte check
 	COTILLA_WASM_DIR="$(CURDIR)/$(WASM_DIST)" pnpm --prefix svelte test
 
-FYNE_GOWORK := $(CURDIR)/tools/fyne.work
+FYNE_GOWORK ?= $(if $(wildcard $(CURDIR)/tools/fyne.local.work),$(CURDIR)/tools/fyne.local.work,$(CURDIR)/tools/fyne.work)
 
 ## fyne: build the native Fyne desktop chat client into dist/bin/cotilla-fyne (against local protocol tree)
 fyne:

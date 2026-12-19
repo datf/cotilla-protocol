@@ -5,3 +5,7 @@
 /testbench/dist/
 /vendor/
 /.vite/
+
+# Local Go workspace override for sibling repos (e.g. ../../fyne-evaui)
+/tools/fyne.local.work
+/tools/fyne.local.work.sum
