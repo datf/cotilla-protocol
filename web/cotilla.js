@@ -832,8 +832,8 @@
 
     // ---- Signaling WebSocket (WebRTC Negotiation & Root Replenishment Only) ----
 
-    connectSignaling() {
-      if (this.isEvicted || !this.roomID) return;
+    connectSignaling(allowWithoutRoom = false) {
+      if (this.isEvicted || (!allowWithoutRoom && !this.roomID)) return;
       const wasm = this._wasm();
       if (wasm && wasm.hasGatewayConn && wasm.hasGatewayConn()) {
         if (wasm.queryPeers) wasm.queryPeers();

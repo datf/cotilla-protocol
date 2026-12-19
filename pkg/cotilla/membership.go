@@ -289,6 +289,14 @@ func (n *Node) handlePeerInfo(from string, pi *PeerInfoFrame) {
 	}
 	if devicePub != "" {
 		ch.sessionToDevice[pi.SignPub] = devicePub
+		if masterPub != "" {
+			for sp := range ch.peerKeyPackages {
+				if sp != pi.SignPub && ch.sessionToMaster[sp] == masterPub && ch.sessionToDevice[sp] == devicePub {
+					delete(ch.peerKeyPackages, sp)
+					delete(ch.admittedInitKeys, sp)
+				}
+			}
+		}
 	}
 	selfSess := ch.sessionAddress(n.ID)
 	n.mu.Unlock()

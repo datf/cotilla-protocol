@@ -16,7 +16,7 @@ WORKDIR /app
 COPY browser/package.json ./
 RUN npm install --omit=dev
 
-COPY browser/test.js browser/test_svelte.js browser/test_audio_and_layout.js browser/test_fyne.js browser/test_av_identity.js ./
+COPY browser/test.js browser/test_svelte.js browser/test_audio_and_layout.js browser/test_fyne.js browser/test_av_identity.js browser/test_chat_mesh.js ./
 
 ENTRYPOINT ["node"]
 CMD ["test.js"]

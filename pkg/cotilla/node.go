@@ -908,6 +908,7 @@ func (n *Node) superviseMesh() {
 	}
 	n.maintainGroupQuotas()
 	n.rebroadcastPendingPairingReq()
+	n.supervisePendingAdmissions()
 	if time.Since(n.lastShuffleAt) >= n.Cfg.ShuffleInterval {
 		n.lastShuffleAt = time.Now()
 		n.stepHyParViewShuffle()
@@ -916,6 +917,35 @@ func (n *Node) superviseMesh() {
 	if time.Since(n.lastCallHeartbeatAt) >= n.callHeartbeatInterval() {
 		n.lastCallHeartbeatAt = time.Now()
 		n.broadcastCallHeartbeats()
+	}
+}
+
+func (n *Node) supervisePendingAdmissions() {
+	if n.Transport == nil || len(n.Transport.Peers()) == 0 {
+		return
+	}
+	n.mu.RLock()
+	var admitRooms []string
+	var pendingJoinChs []*ChannelState
+	for _, ch := range n.channels {
+		if ch == nil || ch.Kind != ChannelPrivate || ch.IsAppDist || n.isSelfEvictedLocked(ch) {
+			continue
+		}
+		if ch.joinedEpoch > 0 && len(ch.peerKeyPackages) > 0 {
+			admitRooms = append(admitRooms, ch.RoomID)
+		} else if ch.joinedEpoch == 0 && (ch.channelInvite != nil || n.masterID != nil) {
+			pendingJoinChs = append(pendingJoinChs, ch)
+		}
+	}
+	n.mu.RUnlock()
+
+	for _, roomID := range admitRooms {
+		rid := roomID
+		n.startBG(func() { n.checkPendingAdmissionsInChannel(rid) })
+	}
+	for _, ch := range pendingJoinChs {
+		targetCh := ch
+		n.startBG(func() { n.sendPeerInfoTo(targetCh, BroadcastAddr) })
 	}
 }
 

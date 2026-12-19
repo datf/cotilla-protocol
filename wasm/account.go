@@ -17,7 +17,11 @@ func ensureActiveNode() error {
 		return nil
 	}
 	if self == nil {
-		return errors.New("identity not initialized")
+		id, err := cot.NewIdentity()
+		if err != nil {
+			return err
+		}
+		self = id
 	}
 	ensureTransport(nil)
 	node = cot.NewNode(self, "", cot.RoomKey{}, protocolCfg, pion, buildNodeHooks())

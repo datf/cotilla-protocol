@@ -320,6 +320,7 @@ async function assertWebSeesVideo(viewer, targetAddrs, { cam = false, screen = f
         }
       }
       return {
+        epoch: app?.activeEpoch,
         callJoined: !!app?.callJoined,
         matched,
         hasVideo: !!p?.hasVideo,
@@ -338,35 +339,120 @@ async function assertWebSeesVideo(viewer, targetAddrs, { cam = false, screen = f
   }
 }
 
-// Helper: verify a Native Fyne peer sees target's cam and/or screen with decoded frames & separate tiles.
-async function assertFyneSeesVideo(viewer, targetAddrs, { cam = false, screen = false }, desc) {
-  const candidates = new Set((Array.isArray(targetAddrs) ? targetAddrs : [targetAddrs]).filter(Boolean));
-  await waitUntil(
-    async () => {
-      const parts = await fetchJSON(`${viewer.url}/call/participants`);
-      const p = parts.find((x) => candidates.has(x.peer_addr));
-      if (!p) return false;
-      if (cam && (!p.has_video || !p.has_cam_frame)) return false;
-      if (screen && (!p.is_screen || !p.has_screen_frame)) return false;
-      if (cam && screen) {
-        const tiles = p.tile_ids || [];
-        const hasCamTile = tiles.some((t) => t.startsWith("cam:"));
-        const hasScrTile = tiles.some((t) => t.startsWith("screen:"));
-        if (!hasCamTile || !hasScrTile || tiles.length < 2) return false;
+// Helper: collect sender-side call diagnostics (Web or Fyne) for a failing viewer.
+async function collectSenderCallDiag(senderPeer, viewerAddrs) {
+  if (!senderPeer) return null;
+  const vAddrs = Array.from(new Set((viewerAddrs || []).filter(Boolean)));
+  if (senderPeer.type === "web") {
+    return senderPeer.page.evaluate(async (addrs) => {
+      const app = window.cotillaApp;
+      const scopeID = app?.callScopeID || "";
+      const matched = addrs.find((a) => scopeID && app?.client?.callPCs?.has(`${scopeID}::${a}`)) || "";
+      const pcEntry = matched ? app.client.callPCs.get(`${scopeID}::${matched}`) : null;
+      let outStats = null;
+      if (pcEntry?.pc?.getStats) {
+        const stats = await pcEntry.pc.getStats().catch(() => null);
+        if (stats) {
+          outStats = [];
+          stats.forEach((r) => {
+            if (r.type === "transport" || r.type === "outbound-rtp") {
+              outStats.push({
+                type: r.type,
+                kind: r.kind,
+                dtls: r.dtlsState,
+                ice: r.iceState,
+                bytesTx: r.bytesSent,
+                pktsTx: r.packetsSent,
+                framesEnc: r.framesEncoded,
+                keyFramesEnc: r.keyFramesEncoded,
+                pliRx: r.pliCount,
+              });
+            }
+          });
+        }
       }
-      return true;
-    },
-    35000,
-    `${viewer.name} sees ${desc}`
-  );
+      const allPCKeys = app?.client?.callPCs ? Array.from(app.client.callPCs.keys()) : [];
+      return {
+        sender: "web",
+        epoch: app?.activeEpoch,
+        callJoined: !!app?.callJoined,
+        matchedViewer: matched,
+        pcCount: allPCKeys.length,
+        pcConn: pcEntry?.pc?.connectionState || "none",
+        pcIce: pcEntry?.pc?.iceConnectionState || "none",
+        pcSig: pcEntry?.pc?.signalingState || "none",
+        camTrackState: pcEntry?.camSender?.track?.readyState || "none",
+        screenTrackState: pcEntry?.screenSender?.track?.readyState || "none",
+        outStats,
+      };
+    }, vAddrs).catch((e) => ({ sender: "web", diagErr: e.message }));
+  }
+  try {
+    const [st, stats] = await Promise.all([
+      fetchJSON(`${senderPeer.url}/status`).catch((e) => ({ err: e.message })),
+      fetchJSON(`${senderPeer.url}/call/stats`).catch((e) => ({ err: e.message })),
+    ]);
+    return {
+      sender: senderPeer.name,
+      epoch: st?.active_epoch,
+      stats,
+    };
+  } catch (e) {
+    return { sender: senderPeer.name, diagErr: e.message };
+  }
 }
 
-async function assertAllSeeVideo(viewers, targetAddrs, opts, desc) {
+// Helper: verify a Native Fyne peer sees target's cam and/or screen with decoded frames & separate tiles.
+async function assertFyneSeesVideo(viewer, targetAddrs, { cam = false, screen = false }, desc, senderPeer = null) {
+  const candidates = new Set((Array.isArray(targetAddrs) ? targetAddrs : [targetAddrs]).filter(Boolean));
+  try {
+    await waitUntil(
+      async () => {
+        const parts = await fetchJSON(`${viewer.url}/call/participants`);
+        const p = parts.find((x) => candidates.has(x.peer_addr));
+        if (!p) return false;
+        if (cam && (!p.has_video || !p.has_cam_frame)) return false;
+        if (screen && (!p.is_screen || !p.has_screen_frame)) return false;
+        if (cam && screen) {
+          const tiles = p.tile_ids || [];
+          const hasCamTile = tiles.some((t) => t.startsWith("cam:"));
+          const hasScrTile = tiles.some((t) => t.startsWith("screen:"));
+          if (!hasCamTile || !hasScrTile || tiles.length < 2) return false;
+        }
+        return true;
+      },
+      35000,
+      `${viewer.name} sees ${desc}`
+    );
+  } catch (err) {
+    const [st, parts, stats] = await Promise.all([
+      fetchJSON(`${viewer.url}/status`).catch((e) => ({ err: e.message })),
+      fetchJSON(`${viewer.url}/call/participants`).catch(() => []),
+      fetchJSON(`${viewer.url}/call/stats`).catch((e) => ({ err: e.message })),
+    ]);
+    const matched = Array.isArray(parts) ? parts.find((x) => candidates.has(x.peer_addr)) || null : null;
+    const localP = Array.isArray(parts) ? parts[0] : null;
+    const senderDiag = await collectSenderCallDiag(senderPeer, [st?.address, localP?.peer_addr]);
+    const diag = {
+      viewerEpoch: st?.active_epoch,
+      viewerAddr: st?.address,
+      viewerCallAddr: localP?.peer_addr,
+      targetAddrs: Array.from(candidates),
+      participantCount: Array.isArray(parts) ? parts.length : 0,
+      matchedParticipant: matched,
+      viewerCallStats: stats,
+      senderDiag,
+    };
+    throw new Error(`${viewer.name} failed ${desc} (diag=${JSON.stringify(diag)}): ${err.message}`);
+  }
+}
+
+async function assertAllSeeVideo(viewers, targetAddrs, opts, desc, senderPeer = null) {
   await Promise.all(
     viewers.map((v) =>
       v.type === "web"
         ? assertWebSeesVideo(v, targetAddrs, opts, desc)
-        : assertFyneSeesVideo(v, targetAddrs, opts, desc)
+        : assertFyneSeesVideo(v, targetAddrs, opts, desc, senderPeer)
     )
   );
 }
@@ -729,10 +815,10 @@ async function runAVIdentityE2E() {
 
     // Dave & Fyne-Dave see Alice's cam, Bob's screen, Charlie's cam+screen, Fyne-Charlie's cam+screen
     await Promise.all([
-      assertAllSeeVideo([dave, fDave], aliceAddrs, { cam: true }, "Alice webcam"),
-      assertAllSeeVideo([dave, fDave], bobAddrs, { screen: true }, "Bob screen"),
-      assertAllSeeVideo([dave, fDave], charlieAddrs, { cam: true, screen: true }, "Charlie cam+screen"),
-      assertAllSeeVideo([dave, fDave], fCharlieAddrs, { cam: true, screen: true }, "Fyne-Charlie cam+screen"),
+      assertAllSeeVideo([dave, fDave], aliceAddrs, { cam: true }, "Alice webcam", alice),
+      assertAllSeeVideo([dave, fDave], bobAddrs, { screen: true }, "Bob screen", bob),
+      assertAllSeeVideo([dave, fDave], charlieAddrs, { cam: true, screen: true }, "Charlie cam+screen", charlie),
+      assertAllSeeVideo([dave, fDave], fCharlieAddrs, { cam: true, screen: true }, "Fyne-Charlie cam+screen", fCharlie),
     ]);
     logPass("Dave & Fyne-Dave see Alice's cam, Bob's screen, Charlie's cam+screen, and Fyne-Charlie's cam+screen.");
 

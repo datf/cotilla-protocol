@@ -202,7 +202,7 @@ func (n *Node) finalizeLocalCommitLocked(ch *ChannelState, mlsCommit *MLSCommit,
 		Reason:          reason,
 		MLSCommit:       mlsCommit,
 		MLSWelcome:      mlsWelcome,
-		CommitterInvite: ch.channelInvite.Redacted(),
+		CommitterInvite: n.committerProofInviteLocked(ch, sess),
 		Timestamp:       time.Now().UnixMilli(),
 	}
 	commit.Signature = hex.EncodeToString(sess.Sign(CanonicalEpochCommitFromCommit(commit)))
@@ -259,9 +259,10 @@ func (n *Node) isAdmissionCoordinatorInChannel(channelID string) bool {
 		connected[selfSess] = true
 		connected[n.Address()] = true
 		if n.Transport != nil {
+			roomPeers := n.channelPeers[channelID]
 			for _, p := range n.Transport.Peers() {
 				connected[p] = true
-				if s := ch.sessionByTransport[p]; s != "" {
+				if s := ch.sessionByTransport[p]; s != "" && (roomPeers == nil || roomPeers[s]) {
 					connected[s] = true
 				}
 			}
@@ -401,11 +402,13 @@ func (n *Node) admitMemberToTreeKEMInChannel(channelID, targetAddr string, kp *K
 	// Prune any stale leaf from the exact same (masterPub, devicePub) so restarting a device
 	// never leaks dead leaves in the ratchet tree.
 	var staleLeaves []int
+	var staleSessions []string
 	if masterPub != "" && devicePub != "" && ch.mlsGroup != nil && ch.mlsGroup.Tree != nil {
 		for i := 0; i < ch.mlsGroup.Tree.NumLeaves; i++ {
 			nd := ch.mlsGroup.Tree.Nodes[2*i]
 			if nd != nil && !nd.Blank && nd.MasterPubHex == masterPub && nd.DevicePubHex == devicePub && nd.SignPubHex != targetAddr {
 				staleLeaves = append(staleLeaves, i)
+				staleSessions = append(staleSessions, nd.SignPubHex)
 			}
 		}
 	}
@@ -414,6 +417,20 @@ func (n *Node) admitMemberToTreeKEMInChannel(channelID, targetAddr string, kp *K
 	if err != nil {
 		n.mu.Unlock()
 		return nil, err
+	}
+	for _, sp := range staleSessions {
+		delete(ch.peerKeyPackages, sp)
+		delete(ch.admittedInitKeys, sp)
+		delete(ch.memberJoinEpoch, sp)
+	}
+	if masterPub != "" && devicePub != "" {
+		for sp := range ch.peerKeyPackages {
+			if sp != targetAddr && ch.sessionToMaster[sp] == masterPub && ch.sessionToDevice[sp] == devicePub {
+				delete(ch.peerKeyPackages, sp)
+				delete(ch.admittedInitKeys, sp)
+				delete(ch.memberJoinEpoch, sp)
+			}
+		}
 	}
 	ch.admittedInitKeys[targetAddr] = kp.InitKey
 	if masterPub != "" && ch.admittedMasters[masterPub] == 0 {
@@ -599,6 +616,9 @@ func (n *Node) installWelcomeGroup(ch *ChannelState, grp *MLSGroup, commit *Epoc
 	n.recordEpochKeyLocked(ch, commit.EpochID, newKey)
 	ch.RoomKey = newKey
 	ch.memberJoinEpoch[selfSess] = commit.EpochID
+	if ch.channelInvite == nil && commit.CommitterInvite != nil {
+		ch.channelInvite = commit.CommitterInvite.Redacted()
+	}
 	if ch.myKeyPackage != nil {
 		ch.admittedInitKeys[selfSess] = ch.myKeyPackage.InitKey
 	}
@@ -737,8 +757,29 @@ func (n *Node) applyMLSCommitLocked(ch *ChannelState, commit *EpochCommit) error
 			ch.mlsGroup.Epoch = uint64(ch.currentEpoch)
 		}
 	}
+	var removedSessions []string
+	if ch.mlsGroup != nil && ch.mlsGroup.Tree != nil {
+		collectLeaf := func(leafIdx int) {
+			if leafIdx >= 0 && leafIdx < ch.mlsGroup.Tree.NumLeaves {
+				if nd := ch.mlsGroup.Tree.Nodes[2*leafIdx]; nd != nil && !nd.Blank && nd.SignPubHex != "" {
+					removedSessions = append(removedSessions, nd.SignPubHex)
+				}
+			}
+		}
+		collectLeaf(commit.MLSCommit.RemovedLeaf)
+		for _, li := range commit.MLSCommit.RemovedLeaves {
+			collectLeaf(li)
+		}
+	}
 	if err := ch.mlsGroup.ProcessCommit(commit.MLSCommit); err != nil {
 		return err
+	}
+	for _, sp := range removedSessions {
+		if sp != commit.AddedPeer {
+			delete(ch.peerKeyPackages, sp)
+			delete(ch.admittedInitKeys, sp)
+			delete(ch.memberJoinEpoch, sp)
+		}
 	}
 	var newKey RoomKey
 	appKey := ch.mlsGroup.ApplicationSecretBytes()
@@ -776,11 +817,47 @@ func (n *Node) applyMLSCommitLocked(ch *ChannelState, commit *EpochCommit) error
 	return nil
 }
 
+func (n *Node) committerProofInviteLocked(ch *ChannelState, sess *Identity) *ChannelInvite {
+	if ch == nil || ch.channelInvite == nil || sess == nil {
+		return nil
+	}
+	parent := ch.channelInvite.Redacted()
+	if parent.InviterPub == sess.Address() {
+		return parent
+	}
+	keyHash := parent.KeyCommitment()
+	if keyHash == "" {
+		keyHash = InviteKeyCommitment(ch.BootstrapKey.String())
+	}
+	ttl := n.Cfg.InviteTTL
+	if ttl <= 0 {
+		ttl = 15 * time.Minute
+	}
+	expiresAt := time.Now().UnixMilli() + ttl.Milliseconds()
+	inv := &ChannelInvite{
+		RoomID:       ch.RoomID,
+		RoomKeyHash:  keyHash,
+		InviterPub:   sess.Address(),
+		EpochID:      ch.currentEpoch,
+		ExpiresAt:    expiresAt,
+		ParentInvite: parent,
+	}
+	canonical := CanonicalChannelInviteWithInvitee(inv.RoomID, inv.InviterPub, "", keyHash, inv.EpochID, inv.ExpiresAt)
+	inv.Signature = hex.EncodeToString(sess.Sign(canonical))
+	return inv
+}
+
 func (n *Node) isAuthorizedCommitterLocked(ch *ChannelState, commit *EpochCommit) bool {
 	if ch == nil || commit == nil {
 		return false
 	}
 	if ch.creatorPub == "" && ch.channelInvite == nil && len(ch.peerInviters) == 0 {
+		return true
+	}
+	// A peer joining/rejoining by room credentials (no channel invite) has not yet
+	// received its initial MLS Welcome; overheard PeerInfoFrames from other joining
+	// peers must not populate ch.creatorPub/peerInviters and block its Welcome.
+	if ch.joinedEpoch == 0 && ch.channelInvite == nil && commit.MLSWelcome != nil {
 		return true
 	}
 	if n.isAdmittedMemberLocked(ch, commit.Evictor) && ch.evictedPeers[commit.Evictor] == 0 {
