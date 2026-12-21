@@ -25,11 +25,15 @@ const colorCyan = "\x1b[36m";
 const colorRed = "\x1b[31m";
 const colorBold = "\x1b[1m";
 
+const _t0 = Date.now();
+function _ts() {
+  return `+${((Date.now() - _t0) / 1000).toFixed(1)}s`;
+}
 function logStep(step, msg) {
-  console.log(`\n${colorBold}${colorCyan}[${step}] ${msg}${colorReset}`);
+  console.log(`\n${colorBold}${colorCyan}[${step}] (${_ts()}) ${msg}${colorReset}`);
 }
 function logPass(msg) {
-  console.log(`   ${colorGreen}✓${colorReset} ${msg}`);
+  console.log(`   ${colorGreen}✓${colorReset} (${_ts()}) ${msg}`);
 }
 function logFail(msg) {
   console.error(`   ${colorRed}✗ ${msg}${colorReset}`);
@@ -181,15 +185,7 @@ async function installHeadlessDisplayMedia(page, label, accentColor) {
           return origGetUserMedia(c);
         };
       }
-      navigator.mediaDevices.getDisplayMedia = async (constraints) => {
-        try {
-          if (origGetDisplayMedia) {
-            const s = await origGetDisplayMedia(constraints);
-            if (s && s.getVideoTracks().length > 0) return s;
-          }
-        } catch {}
-        return makeCanvasScreenStream();
-      };
+      navigator.mediaDevices.getDisplayMedia = async () => makeCanvasScreenStream();
     }
   }, label, accentColor);
 }
@@ -205,7 +201,7 @@ async function openWebPeer(ctx, url, label, accentColor = "#22c55e") {
   });
   page.on("console", (msg) => {
     const t = msg.type();
-    if (t === "error" || (t === "warning" && /call|sframe|ice|offer|answer/i.test(msg.text()))) {
+    if (t === "error" || ((t === "warn" || t === "warning") && /call|sframe|ice|offer|answer/i.test(msg.text()))) {
       console.log(`[${label} ${t}] ${msg.text()}`);
     }
   });
@@ -238,7 +234,7 @@ async function getFyneAddrs(fyne) {
 }
 
 // Helper: verify a Web peer sees target's cam and/or screen tile in DOM with live video frames.
-async function assertWebSeesVideo(viewer, targetAddrs, { cam = false, screen = false }, desc) {
+async function assertWebSeesVideo(viewer, targetAddrs, { cam = false, screen = false }, desc, senderPeer = null) {
   const candidates = Array.isArray(targetAddrs) ? targetAddrs.filter(Boolean) : [targetAddrs].filter(Boolean);
   await viewer.page.evaluate(() => {
     const app = window.cotillaApp;
@@ -319,9 +315,17 @@ async function assertWebSeesVideo(viewer, targetAddrs, { cam = false, screen = f
           });
         }
       }
+      let overlayPeers = [];
+      try {
+        const raw = window.cotilla?.connectedPeers?.();
+        const parsed = raw ? JSON.parse(raw) : [];
+        if (Array.isArray(parsed)) overlayPeers = parsed.map((x) => String(x).slice(0, 8));
+      } catch {}
       return {
         epoch: app?.activeEpoch,
         callJoined: !!app?.callJoined,
+        callParticipantsCount: app?.callParticipants?.size || 0,
+        overlayPeersCount: overlayPeers.length,
         matched,
         hasVideo: !!p?.hasVideo,
         isScreen: !!p?.isScreen,
@@ -335,7 +339,9 @@ async function assertWebSeesVideo(viewer, targetAddrs, { cam = false, screen = f
         trStats,
       };
     }, candidates).catch(() => ({}));
-    throw new Error(`${viewer.name} failed ${desc} (diag=${JSON.stringify(diag)}): ${err.message}`);
+    const vAddrs = await getWebSessionAddr(viewer).catch(() => ({ session: "", transport: "" }));
+    const senderDiag = await collectSenderCallDiag(senderPeer, [vAddrs.session, vAddrs.transport]);
+    throw new Error(`${viewer.name} failed ${desc} (diag=${JSON.stringify({ ...diag, senderDiag })}): ${err.message}`);
   }
 }
 
@@ -372,6 +378,16 @@ async function collectSenderCallDiag(senderPeer, viewerAddrs) {
         }
       }
       const allPCKeys = app?.client?.callPCs ? Array.from(app.client.callPCs.keys()) : [];
+      const transceivers = pcEntry?.pc?.getTransceivers
+        ? pcEntry.pc.getTransceivers().map((t) => ({
+            mid: t.mid,
+            dir: t.direction,
+            curDir: t.currentDirection,
+            txTrack: t.sender?.track?.readyState || "none",
+            hasTxTransform: !!t.sender?.transform,
+          }))
+        : [];
+      const sframeStats = app?.client?.getCallStats ? await app.client.getCallStats().then((s) => s?.worker || s).catch(() => null) : null;
       return {
         sender: "web",
         epoch: app?.activeEpoch,
@@ -383,6 +399,8 @@ async function collectSenderCallDiag(senderPeer, viewerAddrs) {
         pcSig: pcEntry?.pc?.signalingState || "none",
         camTrackState: pcEntry?.camSender?.track?.readyState || "none",
         screenTrackState: pcEntry?.screenSender?.track?.readyState || "none",
+        transceivers,
+        sframeStats,
         outStats,
       };
     }, vAddrs).catch((e) => ({ sender: "web", diagErr: e.message }));
@@ -451,7 +469,7 @@ async function assertAllSeeVideo(viewers, targetAddrs, opts, desc, senderPeer = 
   await Promise.all(
     viewers.map((v) =>
       v.type === "web"
-        ? assertWebSeesVideo(v, targetAddrs, opts, desc)
+        ? assertWebSeesVideo(v, targetAddrs, opts, desc, senderPeer)
         : assertFyneSeesVideo(v, targetAddrs, opts, desc, senderPeer)
     )
   );
@@ -768,13 +786,20 @@ async function runAVIdentityE2E() {
     const ctxDave = await browser.createBrowserContext();
     await ctxDave.overridePermissions(SERVER_URL, ["microphone", "camera"]).catch(() => {});
     const dave = await openWebPeer(ctxDave, freshURL2, "Dave", "#ec4899");
+    console.log(`   [6/12 timing] (${_ts()}) Dave page opened`);
     await dave.page.waitForFunction(() => window.cotillaApp.activeEpoch >= 7, { polling: 250, timeout: 35000 });
+    console.log(`   [6/12 timing] (${_ts()}) Dave reached epoch >= 7`);
 
     await postJSON(`${fDave.url}/room/join`, { link: freshInvite2 });
     await Promise.all([
-      dave.page.waitForFunction(() => window.cotillaApp.activeEpoch >= 8, { polling: 250, timeout: 35000 }),
-      waitUntil(async () => (await fetchJSON(`${fDave.url}/status`)).active_epoch >= 8, 35000, "Fyne-Dave epoch >= 8"),
+      ...[alice, bob, charlie, dave].map((w) =>
+        w.page.waitForFunction(() => window.cotillaApp.activeEpoch >= 8, { polling: 250, timeout: 35000 })
+      ),
+      ...[fAlice, fBob, fCharlie, fDave].map((f) =>
+        waitUntil(async () => (await fetchJSON(`${f.url}/status`)).active_epoch >= 8, 35000, `${f.name} epoch >= 8`)
+      ),
     ]);
+    console.log(`   [6/12 timing] (${_ts()}) All 8 reached epoch >= 8`);
 
     // Dave claims account, sets name "Dave" and avatar
     await dave.page.evaluate(async () => {
@@ -792,6 +817,7 @@ async function runAVIdentityE2E() {
       dave.page.evaluate(() => window.cotillaApp.joinGroupCall()),
       postJSON(`${fDave.url}/call/join`, { audio: true, video: false, screen: false }),
     ]);
+    console.log(`   [6/12 timing] (${_ts()}) Dave & Fyne-Dave claimed + joined call`);
 
     const daveAddrs = await addrMap(dave);
     const fDaveAddrs = await addrMap(fDave);
@@ -833,7 +859,18 @@ async function runAVIdentityE2E() {
     const ctxEve = await browser.createBrowserContext();
     await ctxEve.overridePermissions(SERVER_URL, ["microphone", "camera"]).catch(() => {});
     let eveWeb = await openWebPeer(ctxEve, freshURL3, "Eve-Web", "#a855f7");
-    await eveWeb.page.waitForFunction(() => window.cotillaApp.activeEpoch >= 9, { polling: 250, timeout: 35000 });
+    try {
+      await eveWeb.page.waitForFunction(() => window.cotillaApp.activeEpoch >= 9, { polling: 250, timeout: 35000 });
+    } catch (err) {
+      const diag = await eveWeb.page.evaluate(() => ({
+        epoch: window.cotillaApp?.activeEpoch || 0,
+        roomID: window.cotillaApp?.roomID || "",
+        peers: window.cotillaApp?.client?.peers?.size || 0,
+        direct: window.cotillaApp?.client?.directPeers?.size || 0,
+        overlay: window.cotillaApp?.client?.overlayPeers?.size || 0,
+      })).catch(() => ({}));
+      throw new Error(`Eve-Web failed epoch >= 9 (diag=${JSON.stringify(diag)}): ${err.message}`);
+    }
 
     await eveWeb.page.evaluate(async () => {
       await window.cotillaApp.claimCurrentSession("Eve-Web", "Eve");
@@ -868,15 +905,33 @@ async function runAVIdentityE2E() {
     // Fyne-Eve joins the room (as Eve's paired device) and joins the call
     const freshInvite4 = await alice.page.evaluate(() => window.cotillaApp.client.getInviteData(15 * 60 * 1000).hash);
     await postJSON(`${fEve.url}/room/join`, { link: freshInvite4 });
-    await waitUntil(async () => (await fetchJSON(`${fEve.url}/status`)).active_epoch >= 10, 35000, "Fyne-Eve joins room");
+    await Promise.all([
+      ...[alice, bob, charlie, dave].map((w) =>
+        w.page.waitForFunction(() => window.cotillaApp.activeEpoch >= 10, { polling: 250, timeout: 35000 })
+      ),
+      ...[fAlice, fBob, fCharlie, fDave, fEve].map((f) =>
+        waitUntil(async () => (await fetchJSON(`${f.url}/status`)).active_epoch >= 10, 35000, `${f.name} epoch >= 10`)
+      ),
+    ]);
     await postJSON(`${fEve.url}/call/join`, { audio: true, video: false, screen: false });
 
     const active9 = [...all8, fEve];
     // Verify everyone is still on the call
     await Promise.all([
-      ...[alice, bob, charlie, dave].map((w) =>
-        w.page.waitForFunction(() => window.cotillaApp.callJoined && window.cotillaApp.callParticipants.size >= 9, { polling: 250, timeout: 35000 })
-      ),
+      ...[alice, bob, charlie, dave].map(async (w) => {
+        try {
+          await w.page.waitForFunction(() => window.cotillaApp.callJoined && window.cotillaApp.callParticipants.size >= 9, { polling: 250, timeout: 35000 });
+        } catch (err) {
+          const diag = await w.page.evaluate(() => ({
+            epoch: window.cotillaApp?.activeEpoch || 0,
+            callJoined: !!window.cotillaApp?.callJoined,
+            partCount: window.cotillaApp?.callParticipants?.size || 0,
+            partKeys: Array.from(window.cotillaApp?.callParticipants?.keys() || []).map((k) => k.slice(0, 8)),
+          })).catch(() => ({}));
+          const fEveSt = await fetchJSON(`${fEve.url}/status`).catch(() => ({}));
+          throw new Error(`${w.name} failed 9-peer call check (diag=${JSON.stringify(diag)}, fEveEpoch=${fEveSt.active_epoch}): ${err.message}`);
+        }
+      }),
       ...[fAlice, fBob, fCharlie, fDave, fEve].map((f) =>
         waitUntil(async () => (await fetchJSON(`${f.url}/call/participants`)).length >= 9, 35000, `${f.name} sees 9 call participants`)
       ),
@@ -1072,18 +1127,35 @@ async function runAVIdentityE2E() {
     eveWeb = await openWebPeer(ctxEve, freshURL5, "Eve-Web-Reopen", "#ef4444");
 
     // Wait for Eve's Web client to sync NeoEve name + new avatar from Fyne-Eve
-    await eveWeb.page.waitForFunction(
-      (expAvHash) => {
+    try {
+      await eveWeb.page.waitForFunction(
+        (expAvHash) => {
+          const app = window.cotillaApp;
+          return (
+            app?.account?.localDisplayName === "NeoEve" &&
+            app?.account?.activeAccount?.profile?.avatar_hash === expAvHash &&
+            Boolean(app?.myAvatarUrl)
+          );
+        },
+        { polling: 250, timeout: 35000 },
+        neoEveAvatarHash
+      );
+    } catch (err) {
+      const diag = await eveWeb.page.evaluate(() => {
         const app = window.cotillaApp;
-        return (
-          app?.account?.localDisplayName === "NeoEve" &&
-          app?.account?.activeAccount?.profile?.avatar_hash === expAvHash &&
-          Boolean(app?.myAvatarUrl)
-        );
-      },
-      { polling: 250, timeout: 35000 },
-      neoEveAvatarHash
-    );
+        return {
+          epoch: app?.activeEpoch || 0,
+          roomID: app?.roomID || "",
+          localDisplayName: app?.account?.localDisplayName || "",
+          avatarHash: app?.account?.activeAccount?.profile?.avatar_hash || "",
+          hasMyAvatarUrl: Boolean(app?.myAvatarUrl),
+          peers: app?.client?.peers?.size || 0,
+          direct: app?.client?.directPeers?.size || 0,
+          overlay: app?.client?.overlayPeers?.size || 0,
+        };
+      }).catch(() => ({}));
+      throw new Error(`Eve-Web-Reopen failed NeoEve sync (expAvHash=${neoEveAvatarHash}, diag=${JSON.stringify(diag)}): ${err.message}`);
+    }
 
     // Eve sends "NeoEve" from the Web client
     await sendChat(eveWeb, "NeoEve");

@@ -73,6 +73,7 @@ type AccountSyncController struct {
 
 	hostInvites map[string]*pendingPairingHost // token -> host state
 	activeJoin  *pendingPairingJoin
+	gotSnapshot bool
 }
 
 func newAccountSyncController(n *Node, acct *StoredAccount) *AccountSyncController {
@@ -94,6 +95,16 @@ func (c *AccountSyncController) SyncRoomID() string {
 		return c.activeJoin.invite.SyncRoomID
 	}
 	return ""
+}
+
+// HasPairedSiblings reports whether the account has more than one known device.
+func (c *AccountSyncController) HasPairedSiblings() bool {
+	if c == nil {
+		return false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.account != nil && len(c.account.KnownDevices) > 1
 }
 
 // AccountSnapshot returns a deep copy of the controller's current StoredAccount.
@@ -366,7 +377,24 @@ func (n *Node) joinSyncGroupNoSplitBrain(acct *StoredAccount, syncKey RoomKey) e
 				n.sendPeerInfoTo(chNow, BroadcastAddr)
 			}
 		}
-		timer := time.NewTimer(syncGenesisGraceWindow)
+		half := syncGenesisGraceWindow / 2
+		tHalf := time.NewTimer(half)
+		select {
+		case <-n.supervisorStop:
+			tHalf.Stop()
+			return
+		case <-tHalf.C:
+		}
+		if len(n.liveNonGatewayPeers()) > 0 {
+			n.mu.RLock()
+			chMid := n.channelLocked(syncRoomID)
+			needMid := chMid != nil && chMid.currentEpoch == 0
+			n.mu.RUnlock()
+			if needMid {
+				n.sendPeerInfoTo(chMid, BroadcastAddr)
+			}
+		}
+		timer := time.NewTimer(syncGenesisGraceWindow - half)
 		defer timer.Stop()
 		select {
 		case <-n.supervisorStop:
@@ -504,13 +532,40 @@ func (c *AccountSyncController) AnnounceDeviceAndRequestSnapshot() {
 		SenderDeviceID: c.account.DeviceID,
 		UpdatedAt:      now,
 	}
+	snapCmd := c.buildSnapshotCmdLocked("", nil, false)
 	c.mu.Unlock()
 
 	if raw, err := json.Marshal(announceCmd); err == nil {
 		_, _ = c.node.SendBinaryMessage(syncRoomID, raw)
 	}
-	if raw, err := json.Marshal(reqCmd); err == nil {
-		_, _ = c.node.SendBinaryMessage(syncRoomID, raw)
+	if snapRaw, err := json.Marshal(snapCmd); err == nil {
+		_, _ = c.node.SendBinaryMessage(syncRoomID, snapRaw)
+	}
+	reqRaw, reqErr := json.Marshal(reqCmd)
+	if reqErr == nil {
+		_, _ = c.node.SendBinaryMessage(syncRoomID, reqRaw)
+		c.node.startBG(func() {
+			for _, delay := range []time.Duration{2 * time.Second, 3 * time.Second, 5 * time.Second} {
+				t := time.NewTimer(delay)
+				select {
+				case <-c.node.supervisorStop:
+					t.Stop()
+					return
+				case <-t.C:
+				}
+				c.mu.Lock()
+				done := c.gotSnapshot || c.account == nil || c.activeJoin != nil
+				curSyncRoom := ""
+				if c.account != nil {
+					curSyncRoom = c.account.SyncRoomID
+				}
+				c.mu.Unlock()
+				if done || curSyncRoom == "" {
+					return
+				}
+				_, _ = c.node.SendBinaryMessage(curSyncRoom, reqRaw)
+			}
+		})
 	}
 }
 
@@ -820,6 +875,9 @@ func (c *AccountSyncController) HandleBinaryMessage(roomID, fromSession, fromMas
 		return
 
 	case SyncOpSnapshotRes, SyncOpProfileUpdate:
+		if cmd.Op == SyncOpSnapshotRes {
+			c.gotSnapshot = true
+		}
 		profileChanged = c.mergeProfileLocked(cmd.Profile, cmd.AvatarBytes)
 		for _, r := range cmd.Rooms {
 			c.mergeRoomLocked(r)

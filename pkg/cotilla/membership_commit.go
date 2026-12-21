@@ -472,9 +472,9 @@ func (n *Node) handleEpochCommitInternal(from string, commit *EpochCommit, maxSk
 	if n.masterID != nil {
 		selfMaster = n.masterID.Address()
 	}
-	isBinaryRejoinWelcome := ch.groupType == GroupTypeBinary && currentEpoch == 1 &&
-		ch.mlsGroup != nil && ch.mlsGroup.Tree != nil && ch.mlsGroup.Tree.NumLeaves <= 1 &&
-		commit.MLSWelcome != nil && commit.AddedPeer == selfSess && commit.EpochID > 1
+	isBinaryRejoinWelcome := ch.groupType == GroupTypeBinary &&
+		commit.MLSWelcome != nil && commit.AddedPeer == selfSess &&
+		(commit.EpochID > currentEpoch || (commit.EpochID == currentEpoch && commit.Evictor != "" && commit.Evictor < selfSess))
 	n.mu.RUnlock()
 
 	if evicted || (joinedEpoch > 0 && !admitted && !isBinaryRejoinWelcome) {
@@ -494,7 +494,7 @@ func (n *Node) handleEpochCommitInternal(from string, commit *EpochCommit, maxSk
 		return false
 	}
 	if commit.MLSWelcome != nil && ((joinedEpoch == 0 && (commit.AddedPeer == "" || commit.AddedPeer == selfSess)) ||
-		(commit.AddedPeer == selfSess && commit.EpochID > currentEpoch)) {
+		(commit.AddedPeer == selfSess && commit.EpochID > currentEpoch) || isBinaryRejoinWelcome) {
 		return n.handleWelcomeCommit(from, ch, commit)
 	}
 	return n.handleMemberCommit(ch, commit)
@@ -606,7 +606,10 @@ func (n *Node) installWelcomeGroup(ch *ChannelState, grp *MLSGroup, commit *Epoc
 	selfSess := ch.sessionAddress(n.ID)
 	// Re-check under n.mu.Lock() to prevent TOCTOU from concurrent/duplicate Welcomes
 	// (e.g. live PortEpochCommit + PortSyncRes) overwriting or regressing an admitted epoch.
-	if (ch.joinedEpoch != 0 && commit.AddedPeer != selfSess) || (ch.currentEpoch > 0 && commit.EpochID <= ch.currentEpoch) {
+	isBinaryTieBreak := ch.groupType == GroupTypeBinary &&
+		commit.AddedPeer == selfSess && commit.EpochID == ch.currentEpoch &&
+		commit.Evictor != "" && commit.Evictor < selfSess
+	if (ch.joinedEpoch != 0 && commit.AddedPeer != selfSess) || (ch.currentEpoch > 0 && commit.EpochID <= ch.currentEpoch && !isBinaryTieBreak) {
 		n.mu.Unlock()
 		return nil, false
 	}

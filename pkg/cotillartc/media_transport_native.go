@@ -25,7 +25,7 @@ type callScopeState struct {
 	screenTrack *webrtc.TrackLocalStaticSample
 }
 
-const defaultCallPendingOfferTTL = 10 * time.Second
+const defaultCallPendingOfferTTL = 15 * time.Second
 
 type callPeerConn struct {
 	pc           *webrtc.PeerConnection

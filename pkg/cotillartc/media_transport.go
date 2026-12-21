@@ -287,8 +287,8 @@ func (t *CallMediaTransport) HandlePresence(scopeID, from string, payload *cot.C
 			if st == webrtc.PeerConnectionStateFailed ||
 				st == webrtc.PeerConnectionStateDisconnected ||
 				st == webrtc.PeerConnectionStateClosed ||
-				(st == webrtc.PeerConnectionStateConnecting && age > 8*time.Second) ||
-				(st == webrtc.PeerConnectionStateNew && age > 2500*time.Millisecond) {
+				(st == webrtc.PeerConnectionStateConnecting && age > 15*time.Second) ||
+				(st == webrtc.PeerConnectionStateNew && age > 12*time.Second) {
 				stale = true
 			}
 		}
@@ -315,12 +315,12 @@ func (t *CallMediaTransport) HandlePresence(scopeID, from string, payload *cot.C
 				t.reportError(scopeID, from, "send_offer", err)
 				return
 			}
-			time.AfterFunc(8*time.Second, func() {
+			time.AfterFunc(15*time.Second, func() {
 				t.mu.Lock()
 				cp := t.peers[key]
 				needsRetry := t.scopes[scopeID] != nil && cp != nil && cp.pc != nil && !cp.closed &&
 					cp.pc.ConnectionState() != webrtc.PeerConnectionStateConnected &&
-					time.Since(cp.createdAt) >= 7500*time.Millisecond
+					time.Since(cp.createdAt) >= 14*time.Second
 				t.mu.Unlock()
 				if needsRetry {
 					t.ClosePeer(scopeID, from)

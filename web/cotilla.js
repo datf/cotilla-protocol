@@ -1521,6 +1521,12 @@
         if (entry.closed) return;
         const st = pc.connectionState;
         this._emit("callPeerState", { scopeID, peerAddr, state: st });
+        if (st === "connected" && !entry._outboundCheckScheduled) {
+          entry._outboundCheckScheduled = true;
+          setTimeout(() => {
+            void this._checkCallOutboundStall(scopeID, peerAddr, entry);
+          }, 5000);
+        }
         if (st === "failed" || st === "closed") {
           this._closeCallPeer(scopeID, peerAddr);
           if (st === "failed") {
@@ -1611,12 +1617,14 @@
         const sendScreen = call && !call.opts.listenOnly && call.opts.screen && this._localScreenTrack ? this._localScreenTrack : null;
 
         // Deterministic 3-transceiver layout: mid 0 = audio, mid 1 = cam video, mid 2 = screen video.
-        const audioTr = pc.addTransceiver(sendAudio || "audio", {
+        // Attach RTCRtpScriptTransform BEFORE attaching live tracks via replaceTrack so Chromium
+        // never starts encoding into an untransformed/stalled sender pipeline on late-join PCs.
+        const audioTr = pc.addTransceiver("audio", {
           direction: "sendrecv",
           sendEncodings: [{ maxBitrate: 64000 }],
         });
-        const camTr = pc.addTransceiver(sendCam || "video", { direction: "sendrecv" });
-        const screenTr = pc.addTransceiver(sendScreen || "video", { direction: "sendrecv" });
+        const camTr = pc.addTransceiver("video", { direction: "sendrecv" });
+        const screenTr = pc.addTransceiver("video", { direction: "sendrecv" });
         entry.audioSender = audioTr.sender;
         entry.camSender = camTr.sender;
         entry.videoSender = camTr.sender;
@@ -1628,19 +1636,30 @@
         this._attachSFrameTransform(entry, screenTr.sender, "encrypt", "screen");
         this._attachSFrameTransform(entry, screenTr.receiver, "decrypt", "screen");
         this._applyCodecPreferences(pc);
-        const camP = this._localCamParams || this._localVideoParams;
-        if (sendCam && camP) {
-          void this._applyVideoSenderParameters(entry.camSender, sendCam, camP);
+        const trackPromises = [];
+        if (sendAudio && typeof audioTr.sender.replaceTrack === "function") {
+          trackPromises.push(audioTr.sender.replaceTrack(sendAudio).catch(() => {}));
         }
-        if (sendScreen && this._localScreenParams) {
-          void this._applyVideoSenderParameters(entry.screenSender, sendScreen, this._localScreenParams);
+        const camP = this._localCamParams || this._localVideoParams;
+        if (sendCam && typeof camTr.sender.replaceTrack === "function") {
+          trackPromises.push(camTr.sender.replaceTrack(sendCam).then(() => {
+            if (camP) return this._applyVideoSenderParameters(entry.camSender, sendCam, camP);
+          }).catch(() => {}));
+        }
+        if (sendScreen && typeof screenTr.sender.replaceTrack === "function") {
+          trackPromises.push(screenTr.sender.replaceTrack(sendScreen).then(() => {
+            if (this._localScreenParams) return this._applyVideoSenderParameters(entry.screenSender, sendScreen, this._localScreenParams);
+          }).catch(() => {}));
+        }
+        if (trackPromises.length > 0) {
+          entry._tracksReady = Promise.all(trackPromises);
         }
       }
 
       return entry;
     }
 
-    _wireAnswererTransceivers(entry) {
+    async _wireAnswererTransceivers(entry) {
       const pc = entry.pc;
       const transceivers = pc.getTransceivers ? pc.getTransceivers() : [];
       const call = this.activeCalls.get(entry.scopeID);
@@ -1649,6 +1668,7 @@
       const sendScreen = call && !call.opts.listenOnly && call.opts.screen && this._localScreenTrack ? this._localScreenTrack : null;
 
       let videoIdx = 0;
+      const trackPromises = [];
       for (const tr of transceivers) {
         if (!tr) continue;
         const kind = (tr.receiver && tr.receiver.track && tr.receiver.track.kind) ||
@@ -1660,7 +1680,7 @@
           this._attachSFrameTransform(entry, tr.sender, "encrypt", "audio");
           this._attachSFrameTransform(entry, tr.receiver, "decrypt", "audio");
           if (tr.sender && typeof tr.sender.replaceTrack === "function") {
-            tr.sender.replaceTrack(sendAudio).catch(() => {});
+            trackPromises.push(tr.sender.replaceTrack(sendAudio).catch(() => {}));
           }
         } else if (kind === "video") {
           const isScreen = videoIdx >= 1 || String(tr.mid || "") === "2";
@@ -1677,15 +1697,66 @@
           this._attachSFrameTransform(entry, tr.sender, "encrypt", mediaKind);
           this._attachSFrameTransform(entry, tr.receiver, "decrypt", mediaKind);
           if (tr.sender && typeof tr.sender.replaceTrack === "function") {
-            tr.sender.replaceTrack(trackToSend).then(() => {
+            trackPromises.push(tr.sender.replaceTrack(trackToSend).then(() => {
               if (trackToSend && paramsToApply) {
                 return this._applyVideoSenderParameters(tr.sender, trackToSend, paramsToApply);
               }
-            }).catch(() => {});
+            }).catch(() => {}));
           }
         }
       }
       this._applyCodecPreferences(pc);
+      if (trackPromises.length > 0) {
+        await Promise.all(trackPromises);
+      }
+    }
+
+    async _checkCallOutboundStall(scopeID, peerAddr, entry) {
+      if (entry.closed) return;
+      const c = this.activeCalls.get(scopeID);
+      if (!c || !c.peers.has(peerAddr)) return;
+      if (this.callPCs.get(this._callKey(scopeID, peerAddr)) !== entry) return;
+      if (!entry.pc || entry.pc.connectionState !== "connected" || !entry.pc.getStats) return;
+      // Detect Chromium RTCRtpScriptTransform silent-outbound stall (connected PC with live
+      // local track(s) that has transmitted 0 RTP bytes/packets across all outbound streams).
+      const hasLiveLocal = !c.opts.listenOnly && (
+        (c.opts.audio && this._localAudioTrack && this._localAudioTrack.readyState === "live") ||
+        (c.opts.video && this._localCamTrack && this._localCamTrack.readyState === "live") ||
+        (c.opts.screen && this._localScreenTrack && this._localScreenTrack.readyState === "live")
+      );
+      if (!hasLiveLocal) return;
+      try {
+        const rep = await entry.pc.getStats();
+        let outBytes = 0;
+        let outPkts = 0;
+        let outCount = 0;
+        rep.forEach((r) => {
+          if (r.type === "outbound-rtp") {
+            outCount++;
+            outBytes += r.bytesSent || 0;
+            outPkts += r.packetsSent || 0;
+          }
+        });
+        if (outCount === 0 || outBytes > 0 || outPkts > 0) return;
+      } catch {
+        return;
+      }
+      if (entry.closed || this.callPCs.get(this._callKey(scopeID, peerAddr)) !== entry) return;
+      console.warn("call outbound RTP stall detected (0 bytes/pkts sent on connected PC); recreating PC for", peerAddr);
+      this._closeCallPeer(scopeID, peerAddr);
+      const sa = this._callSelfAddr(scopeID, !!c.isDM);
+      if (sa && sa < peerAddr) {
+        this._initiateCallOffer(scopeID, peerAddr).catch((err) => {
+          console.warn("call outbound stall retry error for", peerAddr, err);
+        });
+      } else if (sa && sa > peerAddr) {
+        try {
+          const wasm = this._wasm();
+          if (wasm.sendCallSignal) {
+            wasm.sendCallSignal(scopeID, peerAddr, "bye", "");
+          }
+        } catch {}
+      }
     }
 
     async _initiateCallOffer(scopeID, peerAddr) {
@@ -1699,6 +1770,10 @@
       if (entry.closed) return;
       entry.makingOffer = true;
       try {
+        if (entry._tracksReady) {
+          await entry._tracksReady;
+          if (entry.closed) return;
+        }
         const offer = await entry.pc.createOffer();
         if (entry.closed) return;
         await entry.pc.setLocalDescription(offer);
@@ -1709,19 +1784,19 @@
         }
         setTimeout(() => {
           if (entry.closed) return;
-          const st = entry.pc && entry.pc.connectionState;
-          if (st === "connected") return;
           const c = this.activeCalls.get(scopeID);
           if (!c || !c.peers.has(peerAddr)) return;
           const cur = this.callPCs.get(this._callKey(scopeID, peerAddr));
           if (cur !== entry) return;
           const sa = this._callSelfAddr(scopeID, !!c.isDM);
           if (!sa || sa >= peerAddr) return;
+          const st = entry.pc && entry.pc.connectionState;
+          if (st === "connected") return;
           this._closeCallPeer(scopeID, peerAddr);
           this._initiateCallOffer(scopeID, peerAddr).catch((err) => {
             console.warn("call offer watchdog retry error for", peerAddr, err);
           });
-        }, 8000);
+        }, 10000);
       } finally {
         entry.makingOffer = false;
       }
@@ -1780,8 +1855,8 @@
           (connSt === "failed" ||
             connSt === "disconnected" ||
             connSt === "closed" ||
-            (connSt === "connecting" && ageMs > 8000) ||
-            (connSt !== "connecting" && ageMs > 2500 && (payload.action === "join" || sigSt === "have-local-offer")));
+            (connSt === "connecting" && ageMs > 15000) ||
+            (connSt !== "connecting" && ageMs > 12000 && (payload.action === "join" || sigSt === "have-local-offer")));
         if (staleUnanswered) {
           this._closeCallPeer(scopeID, from);
         }
@@ -1838,6 +1913,16 @@
 
       if (sig.kind === "bye") {
         this._closeCallPeer(scopeID, from);
+        const selfAddr = this._callSelfAddr(scopeID, !!sig.is_dm);
+        if (selfAddr && selfAddr < from && call.peers.has(from)) {
+          setTimeout(() => {
+            const c = this.activeCalls.get(scopeID);
+            if (!c || !c.peers.has(from) || this._hasCallPeer(scopeID, from)) return;
+            this._initiateCallOffer(scopeID, from).catch((err) => {
+              console.warn("call bye re-offer error for", from, err);
+            });
+          }, 250);
+        }
         return;
       }
 
@@ -1845,10 +1930,12 @@
         const selfAddr = this._callSelfAddr(scopeID, !!sig.is_dm);
         const polite = !selfAddr || selfAddr > from;
         let entry = this.callPCs.get(this._callKey(scopeID, from));
-        if (entry && !entry.closed && (entry.makingOffer || entry.pc.signalingState !== "stable" || entry.pc.connectionState !== "connected")) {
-          if (!polite && (entry.makingOffer || entry.pc.signalingState !== "stable")) {
+        if (entry && !entry.closed) {
+          if (!polite && (entry.makingOffer || entry.pc.signalingState !== "stable" || entry.pc.connectionState === "connected")) {
             return;
           }
+          // Fresh offers from the deterministic offerer always come from a newly created PC;
+          // close any stale/connected local PC before answering so ICE/DTLS match cleanly.
           this._closeCallPeer(scopeID, from);
           entry = null;
         }
@@ -1857,7 +1944,7 @@
         }
         try {
           await entry.pc.setRemoteDescription({ type: "offer", sdp: sig.payload });
-          this._wireAnswererTransceivers(entry);
+          await this._wireAnswererTransceivers(entry);
           await this._flushPendingCandidates(entry);
           const answer = await entry.pc.createAnswer();
           if (entry.closed) return;

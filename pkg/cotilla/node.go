@@ -931,9 +931,14 @@ func (n *Node) supervisePendingAdmissions() {
 		if ch == nil || ch.Kind != ChannelPrivate || ch.IsAppDist || n.isSelfEvictedLocked(ch) {
 			continue
 		}
+		isLoneBinarySync := ch.groupType == GroupTypeBinary &&
+			ch.currentEpoch == 1 &&
+			ch.mlsGroup != nil && ch.mlsGroup.Tree != nil && ch.mlsGroup.Tree.NumLeaves <= 1 &&
+			n.accountSync != nil && n.accountSync.HasPairedSiblings()
 		if ch.joinedEpoch > 0 && len(ch.peerKeyPackages) > 0 {
 			admitRooms = append(admitRooms, ch.RoomID)
-		} else if ch.joinedEpoch == 0 && (ch.channelInvite != nil || n.masterID != nil) {
+		}
+		if (ch.joinedEpoch == 0 && (ch.channelInvite != nil || n.masterID != nil)) || isLoneBinarySync {
 			pendingJoinChs = append(pendingJoinChs, ch)
 		}
 	}
